@@ -411,7 +411,7 @@ object WebUiServer {
         try {
             when {
                 method == "GET" && path == "/" ->
-                    sendHtml(output, INDEX_HTML)
+                    sendHtml(output, INDEX_HTML.replace("__APP_VERSION__", webAppVersionName(context)))
 
                 method == "GET" && path == "/api/status" ->
                     sendJson(output, buildStatusJson(context))
@@ -636,7 +636,12 @@ object WebUiServer {
                         } catch (_: Throwable) {
                             ""
                         }
-                        sendJson(output, "{\"ok\":true,\"avail\":${jsonString(avail)}}")
+                        val copies = try {
+                            TorrentNative.getTorrentAvailability(idx)
+                        } catch (_: Throwable) {
+                            "0"
+                        }
+                        sendJson(output, "{\"ok\":true,\"avail\":${jsonString(avail)},\"copies\":${jsonString(copies)}}")
                     }
                 }
 
@@ -1016,6 +1021,8 @@ object WebUiServer {
         val lsdOn = featurePrefs.getBoolean("lsd", true)
         var freeText = "--"
         var freeLow = false
+        var freeBytesNum = 0L
+        var thresholdBytesNum = 0L
         var usedPctText = ""
         try {
             val freeStat = StatFs(getGlobalSaveFolder(context))
@@ -1024,6 +1031,8 @@ object WebUiServer {
             val thresholdMb = context.getSharedPreferences("storage_settings", Context.MODE_PRIVATE)
                 .getInt("low_space_threshold_mb", 500)
             freeLow = freeBytes < thresholdMb.toLong() * 1024L * 1024L
+            freeBytesNum = freeBytes
+            thresholdBytesNum = thresholdMb.toLong() * 1024L * 1024L
             // Same size formatting as the Storage Space view.
             freeText = formatStorageSize(freeBytes)
             if (totalBytes > 0) {
@@ -1033,7 +1042,8 @@ object WebUiServer {
         } catch (_: Throwable) {
         }
         return "{\"torrents\":$torrents,\"dht\":$dhtOn,\"pex\":$pexOn,\"lsd\":$lsdOn" +
-                ",\"free\":" + jsonString(freeText) + ",\"usedPct\":" + jsonString(usedPctText) + ",\"low\":" + freeLow + "}"
+                ",\"free\":" + jsonString(freeText) + ",\"usedPct\":" + jsonString(usedPctText) + ",\"low\":" + freeLow +
+                ",\"freeBytes\":" + freeBytesNum + ",\"thresholdBytes\":" + thresholdBytesNum + "}"
     }
 
     private fun jsonString(value: String): String {
@@ -2825,6 +2835,15 @@ object WebUiServer {
     // (native 1-based indexes, resolved to hashes here).
     // ---- Backup & Restore (same BackupManager as the app's own screen) ----
 
+    // Just the version name, e.g. "v4.77", for the Web UI title.
+    private fun webAppVersionName(context: Context): String {
+        return try {
+            "v" + (context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "")
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     private fun webAppVersionLabel(context: Context): String {
         return try {
             val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -3596,6 +3615,32 @@ object WebUiServer {
             return
         }
 
+        // Sequential Download / first-and-last-pieces choices from the file
+        // selection screen: saved by info-hash in the same prefs the app
+        // uses, and TorrentService applies them once the torrent is added.
+        val wantSequential = extractJsonStringField(body, "sequential") == "true"
+        val wantFirstLast = extractJsonStringField(body, "firstlast") == "true"
+
+        if (wantSequential || wantFirstLast) {
+            val fileHash = try {
+                TorrentNative.getTorrentFileHash(path)
+            } catch (_: Throwable) {
+                ""
+            }
+            val prefKey = fileHash.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+
+            if (prefKey.isNotBlank()) {
+                if (wantSequential) {
+                    context.getSharedPreferences("sequential_download", Context.MODE_PRIVATE)
+                        .edit().putBoolean(prefKey, true).apply()
+                }
+                if (wantFirstLast) {
+                    context.getSharedPreferences("firstlast_priority", Context.MODE_PRIVATE)
+                        .edit().putBoolean(prefKey, true).apply()
+                }
+            }
+        }
+
         val intent = Intent(context, TorrentService::class.java)
         intent.putExtra("TORRENT_PATH", path)
 
@@ -3876,7 +3921,17 @@ object WebUiServer {
      Statistics, RSS...) so a torrent can be added from anywhere. It sits in
      extra room at the top of each panel and opens the same magnet / file
      rows in a small window. */
-  .overlayPanel { padding-top: 62px; }
+  .metaSpin { display: inline-block; width: 16px; height: 16px; margin-right: 10px; vertical-align: -2px;
+    border: 3px solid rgba(77,208,194,0.25); border-top-color: #4DD0C2; border-radius: 50%;
+    animation: metaSpin 0.9s linear infinite; }
+  .metaDots { display: inline-block; width: 1.3em; text-align: left; }
+  .metaBar { position: relative; height: 10px; margin-top: 10px; border-radius: 5px; background: #242B33; overflow: hidden; }
+  .metaBar > i { position: absolute; top: 0; bottom: 0; width: 30%; border-radius: 5px; background: #1565E0;
+    animation: metaSlide 1.3s ease-in-out infinite; }
+  @keyframes metaSpin { to { transform: rotate(360deg); } }
+  @keyframes metaSlide { 0% { left: -30%; } 100% { left: 100%; } }
+  /* bottom padding keeps the last buttons clear of the fixed status bar */
+  .overlayPanel { padding-top: 62px; padding-bottom: 96px; }
   #floatAddBtn {
     position: fixed; top: 12px; left: 16px; z-index: 60; display: none;
     padding: 8px 14px; font-size: 14px;
@@ -3919,7 +3974,7 @@ object WebUiServer {
 </style>
 </head>
 <body>
-  <div id="trkTitleRow"><button id="trkBtn" type="button" aria-label="Tracker hosts">&#9776;</button><h1>TorrentOr</h1></div>
+  <div id="trkTitleRow"><button id="trkBtn" type="button" aria-label="Tracker hosts">&#9776;</button><h1>TorrentOr</h1><span id="appVersion" style="margin-left:8px;align-self:flex-end;padding-bottom:5px;font-size:16px;font-weight:600;color:var(--text);">__APP_VERSION__</span></div>
   <div id="trkScrim"></div>
   <div id="trkPanel"><h2>Trackers</h2><div id="trkRows"></div></div>
 
@@ -3935,9 +3990,13 @@ object WebUiServer {
   <div class="row">
     <div style="position:relative;flex:1;min-width:200px;display:flex;">
       <input type="text" id="magnetInput" placeholder="Paste magnet link or hash" style="padding-right:38px;">
-      <button type="button" id="magnetClearBtn" title="Clear" style="display:none;position:absolute;right:6px;top:50%;transform:translateY(-50%);padding:2px 9px;background:none;border:0;box-shadow:none;min-width:0;font-size:18px;line-height:1;color:var(--text);">&times;</button>
+      <button type="button" id="magnetClearBtn" title="Clear" style="display:none;position:absolute;right:6px;top:50%;transform:translateY(-50%);padding:2px 9px;background:none;border:0;box-shadow:none;min-width:0;font-size:20px;font-weight:bold;line-height:1;color:#FF1744;">&times;</button>
     </div>
     <button id="addBtn">Add</button>
+  </div>
+  <div style="margin:-3px 0 14px 0;">
+    <button type="button" id="pasteBtn" class="secondary">Paste from Clipboard</button>
+    <span id="pasteMsg" class="meta" style="margin-left:8px;"></span>
   </div>
 
   <div class="row">
@@ -3952,9 +4011,13 @@ object WebUiServer {
       <button class="secondary" onclick="setAllFileChecks(false)">Select None</button>
     </div>
     <div id="uploadFileList"></div>
+    <label style="display:block;margin:12px 0 4px 0;"><input type="checkbox" id="uploadSeqChk"> Sequential Download</label>
+    <label style="display:block;margin:4px 0;"><input type="checkbox" id="uploadFirstLastChk"> Download first and last pieces first</label>
+    <label style="display:block;margin:4px 0 4px 0;"><input type="checkbox" id="ignoreLowSpaceChk"> Ignore low storage space</label>
     <div class="actions">
       <button onclick="submitUpload(true)">Download Selected</button>
       <button onclick="submitUpload(false)">Download All</button>
+      <button class="secondary" id="uploadStreamBtn" onclick="submitUpload(true, true)">Stream</button>
       <button class="secondary" onclick="cancelUpload()">Cancel</button>
     </div>
   </div>
@@ -4401,6 +4464,10 @@ function updateFreeSpace(data) {
   if (!el || typeof data.free !== 'string') return;
   el.textContent = 'Free space: ' + data.free + (data.usedPct ? '\n' + data.usedPct : '');
   el.className = data.low ? 'low' : '';
+  window.__freeLow = !!data.low;
+  window.__freeText = data.free;
+  window.__freeBytes = Number(data.freeBytes || 0);
+  window.__thresholdBytes = Number(data.thresholdBytes || 0);
 }
 
 function updateStatusBar(data) {
@@ -4503,7 +4570,28 @@ function sampleGlobalSpeed(torrents) {
       '&nbsp;&nbsp;&nbsp;<span style="color:#42A5F5;">&uarr; ' + latestUp + ' KB/s</span>';
   }
 
-  drawLineAreaGraph('speedGraphCanvas', downloadSpeedHistory, uploadSpeedHistory);
+  const lastD = downloadSpeedHistory[downloadSpeedHistory.length - 1] || 0;
+  const lastU = uploadSpeedHistory[uploadSpeedHistory.length - 1] || 0;
+  drawLineAreaGraph('speedGraphCanvas', downloadSpeedHistory, uploadSpeedHistory, '#8BC34A', '#42A5F5', {
+    downNum: speedNumberText(lastD), downUnit: speedUnitText(lastD),
+    upNum: speedNumberText(lastU), upUnit: speedUnitText(lastU)
+  });
+}
+
+// Speeds are KB/s here. Show the unit that fits (steps of 1024), like the app.
+function speedNumberText(kb) {
+  const v = Math.max(0, kb);
+  if (v < 1024) return String(v);
+  if (v < 1024 * 1024) return (v / 1024).toFixed(1);
+  if (v < 1024 * 1024 * 1024) return (v / 1024 / 1024).toFixed(2);
+  return (v / 1024 / 1024 / 1024).toFixed(2);
+}
+function speedUnitText(kb) {
+  const v = Math.max(0, kb);
+  if (v < 1024) return 'KB/s';
+  if (v < 1024 * 1024) return 'MB/s';
+  if (v < 1024 * 1024 * 1024) return 'GB/s';
+  return 'TB/s';
 }
 
 // Shared drawing routine for both the main speed graph and the per-
@@ -4511,7 +4599,7 @@ function sampleGlobalSpeed(torrents) {
 // SpeedGraphView.onDraw: rounded dark panel (#1C1F26), a light grid
 // (#2A2E37), and two gradient-filled lines, the second series drawn
 // first so the (usually larger) first series' line/fill sits on top.
-function drawLineAreaGraph(canvasId, seriesA, seriesB, colorA, colorB) {
+function drawLineAreaGraph(canvasId, seriesA, seriesB, colorA, colorB, readout) {
   const canvas = document.getElementById(canvasId);
   if (!canvas) return;
 
@@ -4534,33 +4622,154 @@ function drawLineAreaGraph(canvasId, seriesA, seriesB, colorA, colorB) {
   roundRectPath(ctx, 0, 0, w, h, cornerRadius);
   ctx.fill();
 
-  // qBittorrent-style dashed grid: 4 horizontal lines and 7 vertical columns.
+  // qBittorrent-style dashed grid. With a speed readout, the first
+  // horizontal line runs through the middle of the digits and the first two
+  // vertical lines through the download and upload "0", so each 0 sits on a
+  // grid crossing.
   ctx.strokeStyle = '#585858';
   ctx.lineWidth = 1;
   ctx.setLineDash([5, 4]);
+
+  const READOUT_Y = 0.12;
+  const rowTop = readout ? READOUT_Y : 0.06;
+  const rowStep = readout ? 0.26 : 0.235;
   for (let i = 0; i < 4; i++) {
-    const y = Math.round(h * (0.06 + 0.235 * i)) + 0.5;
+    if (readout && i === 0) continue;   // drawn as four arms around each 0, below
+    const y = readout ? h * (rowTop + rowStep * i) : Math.round(h * (rowTop + rowStep * i)) + 0.5;
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(w, y);
     ctx.stroke();
   }
-  for (let i = 0; i < 7; i++) {
-    const x = Math.round(w * (0.068 + 0.155 * i)) + 0.5;
+
+  let gridX = [];
+  let rd = null;
+  if (readout) {
+    const fs = 15;
+    ctx.font = fs + 'px Roboto, "Segoe UI", Arial, sans-serif';
+    const gap = ctx.measureText(' ').width;
+    // Arrows are drawn as shapes (see below), digit height and 7px wide.
+    const arrowD = 7;
+    const arrowU = 7;
+    const dNumW = ctx.measureText(readout.downNum).width;
+    const uNumW = ctx.measureText(readout.upNum).width;
+    const dUnitW = ctx.measureText(readout.downUnit).width;
+    let downCenter = w * 0.068;
+    downCenter = Math.max(downCenter, 8 + arrowD + gap + dNumW / 2);
+    const downEnd = downCenter + dNumW / 2 + gap + dUnitW;
+    const minUp = downEnd + gap * 1.5 + arrowU + gap + uNumW / 2;
+    const upCenter = Math.max(w * (0.068 + 0.155), minUp);
+    gridX.push(downCenter);
+    for (let gx = upCenter; gx < w; gx += w * 0.155) gridX.push(gx);
+    rd = { downCenter: downCenter, upCenter: upCenter, gap: gap, arrowD: arrowD, arrowU: arrowU, dNumW: dNumW, uNumW: uNumW, fs: fs };
+  } else {
+    for (let i = 0; i < 7; i++) gridX.push(w * (0.068 + 0.155 * i));
+  }
+  gridX.forEach(function(gx, gi) {
+    if (readout && gi < 2) return;      // the two zero columns: drawn as arms below
+    const x = readout ? gx : Math.round(gx) + 0.5;
     ctx.beginPath();
     ctx.moveTo(x, 0);
     ctx.lineTo(x, h);
     ctx.stroke();
+  });
+
+  // The first horizontal line and the two zero columns are grid lines too,
+  // but each is cut open around the middle of its 0: four arms (left, right,
+  // up, down) that start ARM_GAP from the centre and run outward, so a dash
+  // always touches the 0 and the arms never meet.
+  const ARM_GAP = 1.4;
+  if (rd) {
+    const gy = h * READOUT_Y;
+    const midX = (rd.downCenter + rd.upCenter) / 2;
+    function gridArm(x1, y1, x2, y2) {
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+    gridArm(rd.downCenter + ARM_GAP, gy, midX, gy);
+    gridArm(rd.downCenter - ARM_GAP, gy, 0, gy);
+    gridArm(rd.upCenter + ARM_GAP, gy, w, gy);
+    gridArm(rd.upCenter - ARM_GAP, gy, midX, gy);
+    [rd.downCenter, rd.upCenter].forEach(function(cx) {
+      gridArm(cx, gy - ARM_GAP, cx, 0);
+      gridArm(cx, gy + ARM_GAP, cx, h);
+    });
   }
   ctx.setLineDash([]);
 
-  if (seriesA.length < 2 && seriesB.length < 2) return;
+  if (seriesA.length >= 2 || seriesB.length >= 2) {
+    const maxValue = Math.max(1, ...seriesA, ...seriesB);
 
-  const maxValue = Math.max(1, ...seriesA, ...seriesB);
+    // seriesB (upload / peers) drawn first, seriesA (download / seeds) on top.
+    drawGraphSeries(ctx, seriesB, maxValue, w, h, colorB || '#42A5F5');
+    drawGraphSeries(ctx, seriesA, maxValue, w, h, colorA || '#8BC34A');
+  }
 
-  // seriesB (upload / peers) drawn first, seriesA (download / seeds) on top.
-  drawGraphSeries(ctx, seriesB, maxValue, w, h, colorB || '#42A5F5');
-  drawGraphSeries(ctx, seriesA, maxValue, w, h, colorA || '#8BC34A');
+  if (rd) {
+    ctx.font = rd.fs + 'px Roboto, "Segoe UI", Arial, sans-serif';
+    ctx.textBaseline = 'alphabetic';
+    // Real height of a digit, so the middle of the digits sits exactly on
+    // the first horizontal grid line.
+    const zm = ctx.measureText('0');
+    const digitH = zm.actualBoundingBoxAscent || rd.fs * 0.72;
+    const lineY = h * READOUT_Y;
+    const baseY = lineY + digitH / 2;
+
+    function arrowShape(down, cx, color) {
+      const top = lineY - digitH / 2;
+      const bot = lineY + digitH / 2;
+      const hw = 3.2;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.3;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      ctx.moveTo(cx, top);
+      ctx.lineTo(cx, bot);
+      if (down) {
+        ctx.moveTo(cx - hw, bot - hw);
+        ctx.lineTo(cx, bot);
+        ctx.lineTo(cx + hw, bot - hw);
+      } else {
+        ctx.moveTo(cx - hw, top + hw);
+        ctx.lineTo(cx, top);
+        ctx.lineTo(cx + hw, top + hw);
+      }
+      ctx.stroke();
+    }
+
+    function block(down, arrowW, num, numW, unit, center, color) {
+      ctx.fillStyle = color;
+      // Centre the drawn digits (ink), not the advance width, on the crossing.
+      const nm = ctx.measureText(num);
+      const inkL = nm.actualBoundingBoxLeft || 0;
+      const inkR = nm.actualBoundingBoxRight || numW;
+      const inkW = inkL + inkR;
+      const numLeft = center - (inkR - inkL) / 2;
+      arrowShape(down, numLeft - rd.gap - arrowW / 2, color);
+      ctx.fillText(num, numLeft, baseY);
+      ctx.fillText(unit, numLeft + numW + rd.gap, baseY);
+    }
+    block(true, rd.arrowD, readout.downNum, rd.dNumW, readout.downUnit, rd.downCenter, '#8BC34A');
+    block(false, rd.arrowU, readout.upNum, rd.uNumW, readout.upUnit, rd.upCenter, '#42A5F5');
+
+    // The short inner part of each of the four arms is drawn again on top of
+    // the digits, so it shows inside and across the "0" (the long part of the
+    // arms is part of the grid and stays behind the text).
+    ctx.strokeStyle = '#585858';
+    ctx.lineWidth = 1;
+    ctx.lineCap = 'butt';
+    [rd.downCenter, rd.upCenter].forEach(function(cx) {
+      ctx.beginPath();
+      ctx.moveTo(cx + ARM_GAP, lineY); ctx.lineTo(cx + ARM_GAP + 5, lineY);
+      ctx.moveTo(cx - ARM_GAP, lineY); ctx.lineTo(cx - ARM_GAP - 5, lineY);
+      ctx.moveTo(cx, lineY + ARM_GAP); ctx.lineTo(cx, lineY + ARM_GAP + 5);
+      ctx.moveTo(cx, lineY - ARM_GAP); ctx.lineTo(cx, lineY - ARM_GAP - 5);
+      ctx.stroke();
+    });
+  }
 }
 
 function roundRectPath(ctx, x, y, w, h, r) {
@@ -5051,6 +5260,18 @@ function enterSelectModeWith(index) {
 
   ['touchend', 'touchmove', 'touchcancel'].forEach(function(ev) {
     listEl.addEventListener(ev, cancelPress, { passive: true });
+  });
+
+  // Tapping the card itself (not a button, link or the select box) opens
+  // that torrent's panel, the same one the Files button opens.
+  listEl.addEventListener('click', function(e) {
+    if (selectMode) return;
+    if (e.target.closest('button, a, input, label, video, audio, select, textarea')) return;
+    const sel = window.getSelection ? String(window.getSelection()) : '';
+    if (sel) return;
+    const card = e.target.closest('.card[data-tindex]');
+    if (!card) return;
+    toggleFiles(Number(card.dataset.tindex));
   });
 })();
 
@@ -6708,7 +6929,7 @@ async function addMagnetByValue(magnet) {
     pendingMagnetIndex = data.index;
     pendingMagnetValue = data.magnet;
 
-    document.getElementById('uploadPanelTitle').textContent = 'Fetching magnet metadata...';
+    startMetaAnim();
     document.getElementById('uploadFileList').innerHTML = '';
     document.getElementById('uploadPanel').style.display = 'block';
     notePanelOpened();
@@ -6731,6 +6952,22 @@ function openUploadFilesForPath(path, files) {
   renderUploadFiles(files || []);
   document.getElementById('uploadPanel').style.display = 'block';
   notePanelOpened();
+}
+
+// Waiting animation for "Fetching magnet metadata": spinner + cycling
+// dots + a sliding bar. Whatever later sets the title's textContent wipes
+// these elements, which also ends the dots timer by itself.
+function startMetaAnim() {
+  const t = document.getElementById('uploadPanelTitle');
+  t.innerHTML = '<span class="metaSpin"></span>Fetching magnet metadata' +
+    '<span id="metaDots" class="metaDots"></span><div class="metaBar"><i></i></div>';
+  let step = 0;
+  const timer = setInterval(function() {
+    const d = document.getElementById('metaDots');
+    if (!d) { clearInterval(timer); return; }
+    step = (step + 1) % 4;
+    d.textContent = '...'.substring(0, step);
+  }, 450);
 }
 
 let pendingMode = null; // 'torrent' | 'magnet'
@@ -6793,6 +7030,11 @@ document.getElementById('uploadBtn').addEventListener('click', async function() 
 });
 
 function renderUploadFiles(files) {
+  window.__uploadFiles = files;
+  window.__uploadSizes = {};
+  files.forEach(function(f) { window.__uploadSizes[String(f.index)] = Number(f.size || 0); });
+  const streamBtn = document.getElementById('uploadStreamBtn');
+  if (streamBtn) streamBtn.style.display = (pendingMode === 'magnet') ? '' : 'none';
   const list = document.getElementById('uploadFileList');
   list.innerHTML = files.map(function(f) {
     return '<label><input type="checkbox" class="fileCheck" data-index="' + f.index +
@@ -6806,7 +7048,7 @@ function setAllFileChecks(checked) {
   });
 }
 
-async function submitUpload(selectedOnly) {
+async function submitUpload(selectedOnly, streamAfter) {
   if (pendingMode === 'torrent' && !pendingUploadPath) return;
   if (pendingMode === 'magnet' && !pendingMagnetIndex) return;
 
@@ -6815,8 +7057,58 @@ async function submitUpload(selectedOnly) {
   if (selectedOnly) {
     const checks = document.querySelectorAll('.fileCheck:checked');
     const indexes = Array.from(checks).map(function(c) { return c.dataset.index; });
-    if (indexes.length === 0) { alert('Select at least one file'); return; }
+    if (indexes.length === 0 && !streamAfter) { alert('Select at least one file'); return; }
+    // Stream with nothing ticked streams from every file (same as the app).
     selected = indexes.join(',');
+  }
+
+  // Same low-disk-space warning the app shows, unless the box is ticked.
+  const ignoreBox = document.getElementById('ignoreLowSpaceChk');
+  // Warn when the download would push free space under the low-space limit.
+  const sizes = window.__uploadSizes || {};
+  let needed = 0;
+  if (selected) {
+    selected.split(',').forEach(function(i) { needed += (sizes[i] || 0); });
+  } else {
+    Object.keys(sizes).forEach(function(i) { needed += sizes[i]; });
+  }
+  if (window.__freeBytes && (window.__freeBytes - needed) < (window.__thresholdBytes || 0) &&
+      !(ignoreBox && ignoreBox.checked)) {
+    const ok = confirm('Low Disk Space\n\nOnly ' + (window.__freeText || 'a little') +
+      ' free on this device. This download needs ' + formatSize(needed) +
+      ' and may fail if space runs out. Continue anyway?');
+    if (!ok) return;
+  }
+
+  const streamIndex = pendingMagnetIndex;
+
+  // Stream: pick the file and answer any low-space question BEFORE the
+  // torrent is added, so cancelling leaves nothing added.
+  let streamFileIndex = null;
+  if (streamAfter) {
+    const chosenList = selected ? selected.split(',') : null;
+    const pool = (window.__uploadFiles || []).filter(function(f) {
+      return !chosenList || chosenList.indexOf(String(f.index)) >= 0;
+    });
+    const bySize = function(a, b) { return Number(b.size || 0) - Number(a.size || 0); };
+    const vids = pool.filter(function(f) { return fileKind(f.name) === 'video'; }).sort(bySize);
+    const auds = pool.filter(function(f) { return fileKind(f.name) === 'audio'; }).sort(bySize);
+    const pick = vids.length ? vids[0] : (auds.length ? auds[0] : null);
+    if (!pick) { alert('No video or audio file found to stream.'); return; }
+    streamFileIndex = pick.index;
+    try {
+      const r = await api('/api/stream_check?index=' + streamIndex + '&file=' + pick.index);
+      const d = await r.json();
+      if (!d.ok) {
+        if (d.low) {
+          if (!confirm('Low Disk Space\n\n' + (d.error || 'There may not be enough room for this file.') + '\n\nStream anyway?')) return;
+          await api('/api/stream_allow?index=' + streamIndex + '&file=' + pick.index);
+        } else {
+          alert(d.error || 'Cannot stream right now.');
+          return;
+        }
+      }
+    } catch (e) {}
   }
 
   if (pendingMode === 'magnet') {
@@ -6829,7 +7121,9 @@ async function submitUpload(selectedOnly) {
     await api('/api/add_torrent_path', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: pendingUploadPath, selected: selected })
+      body: JSON.stringify({ path: pendingUploadPath, selected: selected,
+        sequential: (document.getElementById('uploadSeqChk') || {}).checked ? 'true' : 'false',
+        firstlast: (document.getElementById('uploadFirstLastChk') || {}).checked ? 'true' : 'false' })
     });
   }
 
@@ -6841,9 +7135,28 @@ async function submitUpload(selectedOnly) {
   const callback = pendingSubmitCallback;
   pendingSubmitCallback = null;
 
+  // Stream: turn on sequential download first so the start of the file
+  // arrives first, then open the same stream panel the torrent card uses.
+  if (pendingMode === 'magnet' && streamIndex) {
+    const wantSeq = streamAfter || !!(document.getElementById('uploadSeqChk') || {}).checked;
+    const wantFirstLast = !!(document.getElementById('uploadFirstLastChk') || {}).checked;
+    const setPiece = async function(setting) {
+      try {
+        await api('/api/torrent_piece_settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: String(streamIndex), setting: setting, enabled: 'true' })
+        });
+      } catch (e) {}
+    };
+    if (wantSeq) await setPiece('sequential');
+    if (wantFirstLast) await setPiece('firstlast');
+  }
+
   resetUploadState();
   refresh();
   if (callback) callback();
+  if (streamAfter && streamIndex) streamTorrent(streamIndex, streamFileIndex);
 }
 
 let pendingSubmitCallback = null;
@@ -7000,7 +7313,7 @@ function renderFilesPanel() {
           '<div class="meta" style="margin-bottom:4px;">Progress</div>' +
           '<canvas id="generalPieceBar" width="600" height="34" style="width:100%;height:34px;display:block;"></canvas>' +
           '<div class="meta" style="margin:4px 0 0;font-size:12px;"><span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#2EA8FF;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> Have&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#00FF6A;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> Downloading&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#242B33;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> Missing</div>' +
-          '<div class="meta" style="margin:10px 0 4px;">Availability</div>' +
+          '<div id="generalAvailLabel" class="meta" style="margin:10px 0 4px;">Availability</div>' +
           '<canvas id="generalAvailBar" width="600" height="34" style="width:100%;height:34px;display:block;"></canvas>' +
           '<div class="meta" style="margin:4px 0 0;font-size:12px;"><span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#FF0030;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> No peers&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#D500FF;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> Some peers&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;<span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#00E1FF;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> Most peers</div>' +
         '</div>'
@@ -7058,12 +7371,13 @@ function renderFilesPanel() {
 
   // Priority and Files tabs carry Close at the top (above); the other
   // tabs keep it at the bottom.
-  const bottomClose = (openFilesTab === 'priority' || !(textTabEndpoints[openFilesTab] || openFilesTab === 'swarmhealth'))
+  // The text tabs (General, Peers, ...) now carry Close at the top too,
+  // pinned while scrolling, so it is always in reach.
+  const topClose = (openFilesTab === 'priority' || !(textTabEndpoints[openFilesTab] || openFilesTab === 'swarmhealth'))
     ? ''
-    : '<div class="actions"><button class="secondary" onclick="toggleFiles(' + index + ')">Close</button></div>';
+    : '<div class="actions" style="position:sticky;top:0;z-index:5;background:var(--bg);padding:8px 0;margin:0;"><button class="secondary" onclick="toggleFiles(' + index + ')">Close</button></div>';
 
-  panel.innerHTML = '<div class="name">Files</div>' + tabs + body + forceButtons + detailActions + saveFolderRow +
-    bottomClose;
+  panel.innerHTML = '<div class="name">Files</div>' + topClose + tabs + body + forceButtons + detailActions + saveFolderRow;
 
   if (openFilesTab === 'swarmhealth') {
     swarmHealthHistory = { seeds: [], peers: [] };
@@ -7521,7 +7835,11 @@ async function loadGeneralAvailBar(index) {
     const res = await api('/api/torrent_piece_availability?index=' + index);
     const data = await res.json();
     if (openFilesIndex !== index || openFilesTab !== 'general') return;
-    if (data.ok) drawGeneralAvailBar(data.avail || '');
+    if (data.ok) {
+      drawGeneralAvailBar(data.avail || '');
+      const lab = document.getElementById('generalAvailLabel');
+      if (lab) lab.textContent = 'Availability: ' + (data.copies || '0');
+    }
   } catch (e) {}
 }
 
@@ -7743,6 +8061,10 @@ function fileTypeIcon(name) {
     return '\u{1F4C4}'; // 📄
   }
   if (['exe', 'msi', 'apk', 'bat', 'sh', 'jar', 'deb', 'dmg', 'run'].indexOf(ext) !== -1) {
+    if (ext === 'apk') {
+      // phone with an app grid (inline SVG so it looks the same everywhere)
+      return '<svg width="16" height="16" viewBox="0 0 24 24" style="vertical-align:-3px;"><rect x="6" y="2" width="12" height="20" rx="2.5" fill="#3fa7ff"/><rect x="8" y="5" width="8" height="12" rx="1" fill="#0b0e14"/><circle cx="12" cy="19.5" r="1" fill="#0b0e14"/><rect x="9.6" y="7.6" width="2.2" height="2.2" rx=".5" fill="#8fd0ff"/><rect x="12.4" y="7.6" width="2.2" height="2.2" rx=".5" fill="#8fd0ff"/><rect x="9.6" y="10.4" width="2.2" height="2.2" rx=".5" fill="#8fd0ff"/><rect x="12.4" y="10.4" width="2.2" height="2.2" rx=".5" fill="#8fd0ff"/></svg>';
+    }
     return '\u{2699}\u{FE0F}'; // ⚙️
   }
   if (['zip', 'rar', '7z', 'tar', 'gz', 'bz2', 'xz'].indexOf(ext) !== -1) {
@@ -7903,7 +8225,7 @@ function askStreamAnyway(status, box, message, onConfirm) {
   });
 }
 
-async function streamTorrent(index) {
+async function streamTorrent(index, preFile) {
   closeStreamPanel();
   const panel = document.createElement('div');
   panel.id = 'streamPanel';
@@ -7972,6 +8294,11 @@ async function streamTorrent(index) {
         status.textContent = chkData.error || 'Cannot stream right now.';
       }
     };
+
+    if (preFile !== undefined && preFile !== null) {
+      const preset = videos.concat(audios).filter(function(c) { return c.f.index === preFile; })[0];
+      if (preset) { await playFile(preset); return; }
+    }
 
     if (videos.length > 0 && audios.length > 0) {
       // Both kinds in this torrent: let the user choose what to play.
@@ -8137,7 +8464,7 @@ const AUTO_ICONS = {
   'Apply': 'check', 'Apply Threshold': 'check', 'Use This Folder': 'check',
   'Create Backup (download)': 'save', 'Restore': 'recheck',
   'Cancel': 'selectnone', 'Clear': 'selectnone', 'Clear all': 'selectnone', 'Reset filters': 'selectnone',
-  'Clear Log': 'trash', 'Copy Log': 'copy',
+  'Clear Log': 'trash', 'Copy Log': 'copy', 'Paste from Clipboard': 'copy',
   'Add All': 'plus',
   'Download All': 'download', 'Download Selected': 'download', 'Download': 'download',
   'Change Default Folder': 'edit', 'New Folder': 'folder',
@@ -8174,6 +8501,45 @@ setInterval(addMissingIcons, 500);
   });
   setInterval(sync, 300);   // also covers the box being filled / emptied by code
   sync();
+})();
+
+// ---- "Paste from Clipboard" button (same idea as the app's) ------------
+// One tap reads the clipboard; a magnet link or an info hash goes into the
+// box. It never runs by itself. If the browser does not allow reading the
+// clipboard on this address, the box is focused so the text can be pasted
+// by long-pressing it.
+(function() {
+  const btn = document.getElementById('pasteBtn');
+  const msg = document.getElementById('pasteMsg');
+  const magnet = document.getElementById('magnetInput');
+  if (!btn || !magnet) return;
+  let msgTimer = null;
+  function say(text) {
+    msg.textContent = text;
+    if (msgTimer) clearTimeout(msgTimer);
+    msgTimer = setTimeout(function() { msg.textContent = ''; }, 4000);
+  }
+  function looksLikeTorrent(t) {
+    return /^magnet:\?/i.test(t) || (t.length === 40 && !/[^0-9a-fA-F]/.test(t)) || (t.length === 32 && !/[^A-Za-z2-7]/.test(t));
+  }
+  btn.addEventListener('click', async function() {
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      magnet.focus();
+      say('Long-press the box and tap Paste');
+      return;
+    }
+    try {
+      const text = ((await navigator.clipboard.readText()) || '').trim();
+      if (!text) { say('The clipboard is empty'); return; }
+      if (!looksLikeTorrent(text)) { say("Clipboard doesn't contain a magnet link or hash"); return; }
+      magnet.value = text;
+      magnet.dispatchEvent(new Event('input'));
+      say('Pasted');
+    } catch (e) {
+      magnet.focus();
+      say('Long-press the box and tap Paste');
+    }
+  });
 })();
 
 // ---- Floating "+ Add" on every full-screen panel -----------------------

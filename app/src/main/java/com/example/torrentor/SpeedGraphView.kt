@@ -93,7 +93,7 @@ class SpeedGraphView @JvmOverloads constructor(
         // "columns", all in the same light grey dashes.
         // The first horizontal line runs through the middle of the speed
         // digits, so each "0" sits exactly on a grid crossing.
-        for (i in 0..3) {
+        for (i in 1..3) {
             val y = h * (READOUT_Y + 0.26f * i)
             canvas.drawLine(0f, y, w, y, gridPaint)
         }
@@ -101,11 +101,26 @@ class SpeedGraphView @JvmOverloads constructor(
         // zeros of the readout; the rest continue at the normal spacing.
         val (gridX1, gridX2) = readoutCenters(w)
         val step = w * 0.155f
-        canvas.drawLine(gridX1, 0f, gridX1, h, gridPaint)
-        var gx = gridX2
+        var gx = gridX2 + step
         while (gx < w) {
             canvas.drawLine(gx, 0f, gx, h, gridPaint)
             gx += step
+        }
+
+        // The first horizontal line and the two zero columns are cut open
+        // around the middle of each "0": four arms (left, right, up, down)
+        // that start a small gap from the centre and run outward, so they
+        // never meet and leave room for a dot.
+        val armGap = ARM_GAP_DP * resources.displayMetrics.density
+        val rowY = h * READOUT_Y
+        val midX = (gridX1 + gridX2) / 2f
+        canvas.drawLine(gridX1 + armGap, rowY, midX, rowY, gridPaint)
+        canvas.drawLine(gridX1 - armGap, rowY, 0f, rowY, gridPaint)
+        canvas.drawLine(gridX2 + armGap, rowY, w, rowY, gridPaint)
+        canvas.drawLine(gridX2 - armGap, rowY, midX, rowY, gridPaint)
+        for (cx in floatArrayOf(gridX1, gridX2)) {
+            canvas.drawLine(cx, rowY - armGap, cx, 0f, gridPaint)
+            canvas.drawLine(cx, rowY + armGap, cx, h, gridPaint)
         }
 
         drawReadout(canvas, w, h)
@@ -126,6 +141,17 @@ class SpeedGraphView @JvmOverloads constructor(
     }
 
     private val READOUT_Y = 0.12f
+
+    // Gap between the centre of a "0" and where the four grid arms start.
+    private val ARM_GAP_DP = 1.4f
+
+    // Solid, grid-coloured paint for the short inner part of the arms that is
+    // drawn again on top of the digits.
+    private val armOverlayPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#585858")
+        strokeWidth = 2f
+        style = Paint.Style.STROKE
+    }
 
     private val readoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 14f * resources.displayMetrics.scaledDensity
@@ -191,7 +217,10 @@ class SpeedGraphView @JvmOverloads constructor(
             readoutPaint.color = color
             val arrowW = readoutPaint.measureText(arrow)
             val numW = readoutPaint.measureText(number)
-            val numLeft = center - numW / 2f
+            // Centre the drawn digits (ink), not the advance width.
+            val nb = android.graphics.Rect()
+            readoutPaint.getTextBounds(number, 0, number.length, nb)
+            val numLeft = center - (nb.left + nb.right) / 2f
             canvas.drawText(arrow, numLeft - gap - arrowW, baseline, readoutPaint)
             canvas.drawText(number, numLeft, baseline, readoutPaint)
             canvas.drawText(unit, numLeft + numW + gap, baseline, readoutPaint)
@@ -199,6 +228,19 @@ class SpeedGraphView @JvmOverloads constructor(
 
         block("\u2193", downNumber(), downUnit(), downCenter, downloadColor)
         block("\u2191", upNumber(), upUnit(), upCenter, uploadColor)
+
+        // The short inner part of each arm again, on top of the digits, so
+        // it shows inside and across the "0".
+        val d = resources.displayMetrics.density
+        val g = ARM_GAP_DP * d
+        val len = 5f * d
+        val rowY = h * READOUT_Y
+        for (cx in floatArrayOf(downCenter, upCenter)) {
+            canvas.drawLine(cx + g, rowY, cx + g + len, rowY, armOverlayPaint)
+            canvas.drawLine(cx - g, rowY, cx - g - len, rowY, armOverlayPaint)
+            canvas.drawLine(cx, rowY + g, cx, rowY + g + len, armOverlayPaint)
+            canvas.drawLine(cx, rowY - g, cx, rowY - g - len, armOverlayPaint)
+        }
     }
 
     private fun verticalFade(color: Int, h: Float): LinearGradient {

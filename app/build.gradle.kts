@@ -35,8 +35,8 @@ android {
 
         // (changed) Raise versionCode with every release you install over an
         // older one. Android refuses an update whose versionCode is lower.
-        versionCode = 393
-        versionName = "4.72"
+        versionCode = 419
+        versionName = "4.98"
 
         ndk {
             abiFilters += appAbis

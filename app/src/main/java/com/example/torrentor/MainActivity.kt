@@ -69,6 +69,12 @@ class MainActivity : AppCompatActivity() {
     private var selectMode = false
     private val selectedTorrents = mutableSetOf<Int>()
     private var skipMagnetSelection = false
+    // Index of a magnet that was added (paused) only to fetch its metadata
+    // and has not been confirmed or cancelled yet. If the user leaves with
+    // the system Back gesture instead of the Cancel button, that torrent
+    // used to stay behind paused, and adding the same magnet again was
+    // refused as "already added". -1 when nothing is pending.
+    private var pendingMagnetIndex = -1
     // Bug fix: this and sortMode below used to only live in memory, so the
     // chosen filter/sort reset to "All"/"None" every time the app was
     // closed and reopened (a fresh Activity re-initializes these fields to
@@ -705,6 +711,14 @@ class MainActivity : AppCompatActivity() {
                     onBackPressedDispatcher.onBackPressed()
                     isEnabled = true
                 } else {
+                    val orphan = pendingMagnetIndex
+                    if (orphan > 0) {
+                        skipMagnetSelection = true
+                        try {
+                            TorrentNative.removeTorrent(orphan, false)
+                        } catch (_: Throwable) {
+                        }
+                    }
                     showMainScreen()
                 }
             }
@@ -1068,6 +1082,16 @@ class MainActivity : AppCompatActivity() {
         }
         stopRssUiRefresh()
         stopLogUiRefresh()
+        // Closing the app while a magnet is still fetching metadata / waiting
+        // on the file list must not leave it behind in the engine (which keeps
+        // running in its service) - it was never confirmed with Download.
+        if (isFinishing && pendingMagnetIndex > 0) {
+            try {
+                TorrentNative.removeTorrent(pendingMagnetIndex, false)
+            } catch (_: Throwable) {
+            }
+            pendingMagnetIndex = -1
+        }
         super.onDestroy()
     }
 
@@ -1257,6 +1281,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showMainScreen() {
+        pendingMagnetIndex = -1
         rememberMainScroll()
 
         stopNetworkFeaturesAutoRefresh()
@@ -1551,7 +1576,8 @@ class MainActivity : AppCompatActivity() {
         val magnetClear = TextView(this).apply {
             text = "\u2715"
             textSize = 18f
-            setTextColor(Color.WHITE)
+            setTextColor(Color.rgb(0xFF, 0x17, 0x44))
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             gravity = android.view.Gravity.CENTER
             visibility = android.view.View.GONE
             contentDescription = "Clear"
@@ -5376,6 +5402,7 @@ class MainActivity : AppCompatActivity() {
     private fun confirmLowDiskSpaceThenRun(
         ignoreLowSpace: Boolean,
         targetPath: String = getGlobalSaveFolder(),
+        neededBytes: Long = 0L,
         onContinue: () -> Unit
     ) {
         if (ignoreLowSpace) {
@@ -5390,15 +5417,19 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        if (free >= getLowSpaceThresholdBytes()) {
+        // Warn when the download would push free space under the low-space
+        // limit (not only when free space is already under it).
+        if (free - neededBytes >= getLowSpaceThresholdBytes()) {
             onContinue()
             return
         }
 
+        val needText = if (neededBytes > 0L) " This download needs ${formatSize(neededBytes)}." else ""
+
         AlertDialog.Builder(this)
             .setTitle("Low Disk Space")
             .setMessage(
-                "Only ${formatSize(free)} free on this device. " +
+                "Only ${formatSize(free)} free on this device.$needText " +
                         "This download may fail if space runs out. Continue anyway?"
             )
             .setPositiveButton("Continue") { _, _ -> onContinue() }
@@ -5637,6 +5668,20 @@ class MainActivity : AppCompatActivity() {
             TorrentNative.setSequentialDownload(hash, enabled)
         } catch (_: Throwable) {
             // Not fatal - see note above.
+        }
+    }
+
+    private fun applyFirstLastForHash(hash: String, enabled: Boolean) {
+        if (hash.isBlank()) return
+
+        firstLastPriorityPrefs().edit()
+            .putBoolean(normalizeHashForDateKey(hash), enabled)
+            .apply()
+
+        try {
+            TorrentNative.setFirstLastPiecePriority(hash, enabled)
+        } catch (_: Throwable) {
+            // Not fatal - the saved choice is applied once metadata is ready.
         }
     }
 
@@ -7010,6 +7055,18 @@ class MainActivity : AppCompatActivity() {
             return false
         }
 
+        // A torrent the user removed keeps its old entry in the store but is
+        // flagged as deleted - it must not count as "already added", or the
+        // same magnet could never be added again.
+        val flaggedDeleted = try {
+            getSharedPreferences("deleted_torrents", MODE_PRIVATE).getBoolean(target, false)
+        } catch (_: Throwable) {
+            false
+        }
+        if (flaggedDeleted) {
+            return false
+        }
+
         val entries = try {
             getSharedPreferences("torrent_store", MODE_PRIVATE)
                 .getString("entries", "")
@@ -7112,6 +7169,8 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        pendingMagnetIndex = torrentIndex
+
         var currentSaveFolder = getGlobalSaveFolder()
 
         val root = LinearLayout(this).apply {
@@ -7188,6 +7247,12 @@ class MainActivity : AppCompatActivity() {
             isChecked = false
         }
 
+        val firstLastCheckBox = CheckBox(this).apply {
+            text = "Download first and last pieces first"
+            setTextColor(Color.WHITE)
+            isChecked = false
+        }
+
         val ignoreLowSpaceCheckBox = CheckBox(this).apply {
             text = "Ignore low storage space"
             setTextColor(Color.WHITE)
@@ -7206,6 +7271,10 @@ class MainActivity : AppCompatActivity() {
                     applySequentialDownloadForHash(
                         getSafeTorrentHashForAction(torrentIndex),
                         sequentialCheckBox.isChecked
+                    )
+                    applyFirstLastForHash(
+                        getSafeTorrentHashForAction(torrentIndex),
+                        firstLastCheckBox.isChecked
                     )
 
                     saveMagnetOnly(magnet)
@@ -7233,11 +7302,32 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        root.addView(title)
+        // Waiting animation: a small spinner beside the title, a sliding
+        // bar under it, and the dots after "metadata" cycling . .. ...
+        val waitTeal = Color.rgb(0x4D, 0xD0, 0xC2)
+        val waitSpinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(waitTeal)
+        }
+        val titleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            addView(waitSpinner, LinearLayout.LayoutParams(64, 64).apply { rightMargin = 24 })
+            addView(title)
+        }
+        val waitBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(0x3D, 0x8E, 0xE8))
+            scaleY = 3f   // thicker bar
+        }
+
+        root.addView(titleRow)
+        root.addView(waitBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 36).apply { topMargin = 16; bottomMargin = 16 })
         root.addView(statusText)
         root.addView(saveFolderText)
         root.addView(changeSaveFolderButton)
         root.addView(sequentialCheckBox)
+        root.addView(firstLastCheckBox)
         root.addView(ignoreLowSpaceCheckBox)
         root.addView(downloadNowButton)
         root.addView(cancelButton)
@@ -7247,6 +7337,16 @@ class MainActivity : AppCompatActivity() {
         }
 
         setContentView(outerScroll)
+
+        var dotStep = 0
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                if (!title.isAttachedToWindow) return
+                dotStep = (dotStep + 1) % 4
+                title.text = "Fetching magnet metadata" + ".".repeat(dotStep)
+                handler.postDelayed(this, 450L)
+            }
+        }, 450L)
 
         waitForMagnetMetadata(torrentIndex, magnet, onAdded)
     }
@@ -7309,6 +7409,7 @@ class MainActivity : AppCompatActivity() {
 
         val selected = mutableSetOf<Int>()
         val allIndexes = mutableSetOf<Int>()
+        val sizeByIndex = mutableMapOf<Int, Long>()
         val checkBoxes = mutableListOf<CheckBox>()
 
         val lines = fileData.split("\n").filter { it.isNotBlank() }
@@ -7322,6 +7423,7 @@ class MainActivity : AppCompatActivity() {
             val sizeBytes = parts[2].toLongOrNull() ?: 0L
 
             allIndexes.add(index)
+            sizeByIndex[index] = sizeBytes
             selected.add(index)
 
             val checkBox = CheckBox(this).apply {
@@ -7436,6 +7538,12 @@ class MainActivity : AppCompatActivity() {
             isChecked = false
         }
 
+        val firstLastCheckBox = CheckBox(this).apply {
+            text = "Download first and last pieces first"
+            setTextColor(Color.WHITE)
+            isChecked = false
+        }
+
         val ignoreLowSpaceCheckBox = CheckBox(this).apply {
             text = "Ignore low storage space"
             setTextColor(Color.WHITE)
@@ -7452,13 +7560,18 @@ class MainActivity : AppCompatActivity() {
 
                 confirmLowDiskSpaceThenRun(
                     ignoreLowSpaceCheckBox.isChecked,
-                    targetPath = currentSaveFolder
+                    targetPath = currentSaveFolder,
+                    neededBytes = selected.sumOf { sizeByIndex[it] ?: 0L }
                 ) {
                     val indexes = selected.sorted().joinToString(",")
 
                     applySequentialDownloadForHash(
                         getSafeTorrentHashForAction(torrentIndex),
                         sequentialCheckBox.isChecked
+                    )
+                    applyFirstLastForHash(
+                        getSafeTorrentHashForAction(torrentIndex),
+                        firstLastCheckBox.isChecked
                     )
 
                     saveMagnetOnly(magnet)
@@ -7483,13 +7596,18 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 confirmLowDiskSpaceThenRun(
                     ignoreLowSpaceCheckBox.isChecked,
-                    targetPath = currentSaveFolder
+                    targetPath = currentSaveFolder,
+                    neededBytes = allIndexes.sumOf { sizeByIndex[it] ?: 0L }
                 ) {
                     val indexes = allIndexes.sorted().joinToString(",")
 
                     applySequentialDownloadForHash(
                         getSafeTorrentHashForAction(torrentIndex),
                         sequentialCheckBox.isChecked
+                    )
+                    applyFirstLastForHash(
+                        getSafeTorrentHashForAction(torrentIndex),
+                        firstLastCheckBox.isChecked
                     )
 
                     saveMagnetOnly(magnet)
@@ -7515,15 +7633,19 @@ class MainActivity : AppCompatActivity() {
                 val chosen: Set<Int> = if (selected.isEmpty()) allIndexes.toSet() else selected.toSet()
                 val indexes = chosen.sorted().joinToString(",")
 
-                applySequentialDownloadForHash(getSafeTorrentHashForAction(torrentIndex), true)
+                // The torrent is only added once a file is really chosen to
+                // stream (and any low-space question is answered "Stream
+                // anyway"). Cancelling either dialog leaves nothing added.
+                launchStream(torrentIndex, chosen) {
+                    applySequentialDownloadForHash(getSafeTorrentHashForAction(torrentIndex), true)
 
-                saveMagnetOnly(magnet)
-                TorrentNative.setTorrentFilePriorities(torrentIndex, indexes)
-                saveFileSelectionForTorrent(torrentIndex, chosen)
-                TorrentNative.resumeTorrent(torrentIndex)
-                onAdded?.invoke()
-                showMainScreen()
-                launchStream(torrentIndex, chosen)
+                    saveMagnetOnly(magnet)
+                    TorrentNative.setTorrentFilePriorities(torrentIndex, indexes)
+                    saveFileSelectionForTorrent(torrentIndex, chosen)
+                    TorrentNative.resumeTorrent(torrentIndex)
+                    onAdded?.invoke()
+                    showMainScreen()
+                }
             }
         }
 
@@ -7542,6 +7664,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(saveFolderText)
         container.addView(changeSaveFolderButton)
         container.addView(sequentialCheckBox)
+        container.addView(firstLastCheckBox)
         container.addView(ignoreLowSpaceCheckBox)
         container.addView(downloadSelected)
         container.addView(downloadAll)
@@ -7602,6 +7725,7 @@ class MainActivity : AppCompatActivity() {
 
         val selected = mutableSetOf<Int>()
         val allIndexes = mutableSetOf<Int>()
+        val sizeByIndex = mutableMapOf<Int, Long>()
         val checkBoxes = mutableListOf<CheckBox>()
         val lines = fileData.split("\n").filter { it.isNotBlank() }
 
@@ -7614,6 +7738,7 @@ class MainActivity : AppCompatActivity() {
             val sizeBytes = parts[2].toLongOrNull() ?: 0L
 
             allIndexes.add(index)
+            sizeByIndex[index] = sizeBytes
 
             val checkBox = CheckBox(this).apply {
                 text = "${fileTypeIcon(name)} $name (${formatSize(sizeBytes)})"
@@ -7693,6 +7818,12 @@ class MainActivity : AppCompatActivity() {
             isChecked = false
         }
 
+        val firstLastCheckBox = CheckBox(this).apply {
+            text = "Download first and last pieces first"
+            setTextColor(Color.WHITE)
+            isChecked = false
+        }
+
         val ignoreLowSpaceCheckBox = CheckBox(this).apply {
             text = "Ignore low storage space"
             setTextColor(Color.WHITE)
@@ -7719,6 +7850,20 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        fun persistFirstLastChoice(enabled: Boolean) {
+            val hash = try {
+                TorrentNative.getTorrentFileHash(filePath)
+            } catch (_: Throwable) {
+                ""
+            }
+
+            if (hash.isNotBlank()) {
+                firstLastPriorityPrefs().edit()
+                    .putBoolean(normalizeHashForDateKey(hash), enabled)
+                    .apply()
+            }
+        }
+
         val downloadSelected = Button(this).apply {
             text = "Download Selected"
             setOnClickListener {
@@ -7729,11 +7874,13 @@ class MainActivity : AppCompatActivity() {
 
                 confirmLowDiskSpaceThenRun(
                     ignoreLowSpaceCheckBox.isChecked,
-                    targetPath = selectedSaveFolder
+                    targetPath = selectedSaveFolder,
+                    neededBytes = selected.sumOf { sizeByIndex[it] ?: 0L }
                 ) {
                     val indexes = selected.sorted().joinToString(",")
 
                     persistSequentialDownloadChoice(sequentialCheckBox.isChecked)
+                    persistFirstLastChoice(firstLastCheckBox.isChecked)
 
                     val intent = Intent(this@MainActivity, TorrentService::class.java)
                     intent.putExtra("TORRENT_PATH", filePath)
@@ -7752,9 +7899,11 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 confirmLowDiskSpaceThenRun(
                     ignoreLowSpaceCheckBox.isChecked,
-                    targetPath = selectedSaveFolder
+                    targetPath = selectedSaveFolder,
+                    neededBytes = allIndexes.sumOf { sizeByIndex[it] ?: 0L }
                 ) {
                     persistSequentialDownloadChoice(sequentialCheckBox.isChecked)
+                    persistFirstLastChoice(firstLastCheckBox.isChecked)
 
                     val intent = Intent(this@MainActivity, TorrentService::class.java)
                     intent.putExtra("TORRENT_PATH", filePath)
@@ -7811,6 +7960,7 @@ class MainActivity : AppCompatActivity() {
         container.addView(saveFolderText)
         container.addView(changeSaveFolderButton)
         container.addView(sequentialCheckBox)
+        container.addView(firstLastCheckBox)
         container.addView(ignoreLowSpaceCheckBox)
         container.addView(downloadSelected)
         container.addView(downloadAll)
@@ -7838,7 +7988,7 @@ class MainActivity : AppCompatActivity() {
     // in an external player while it downloads. Checks free space first.
     private class StreamCandidate(val idx: Int, val name: String, val size: Long, val isVideo: Boolean)
 
-    private fun launchStream(torrentIndex: Int, onlyIndexes: Set<Int>?) {
+    private fun launchStream(torrentIndex: Int, onlyIndexes: Set<Int>?, beforeStart: (() -> Unit)? = null) {
         val videoExt = setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg", "3gp")
         val audioExt = setOf("mp3", "m4a", "flac", "wav", "ogg", "oga", "aac", "opus", "wma")
         val cands = mutableListOf<StreamCandidate>()
@@ -7877,16 +8027,16 @@ class MainActivity : AppCompatActivity() {
 
             AlertDialog.Builder(this)
                 .setTitle("Stream which file?")
-                .setItems(labels) { _, which -> streamCandidate(torrentIndex, list[which]) }
+                .setItems(labels) { _, which -> streamCandidate(torrentIndex, list[which], beforeStart) }
                 .setNegativeButton("Cancel", null)
                 .show()
             return
         }
 
-        streamCandidate(torrentIndex, if (videos.isNotEmpty()) videos[0] else audios.maxByOrNull { it.size }!!)
+        streamCandidate(torrentIndex, if (videos.isNotEmpty()) videos[0] else audios.maxByOrNull { it.size }!!, beforeStart)
     }
 
-    private fun streamCandidate(torrentIndex: Int, c: StreamCandidate) {
+    private fun streamCandidate(torrentIndex: Int, c: StreamCandidate, beforeStart: (() -> Unit)? = null) {
         val problem = StreamSupport.spaceProblem(torrentIndex, c.idx)
         if (problem != null) {
             AlertDialog.Builder(this)
@@ -7894,6 +8044,7 @@ class MainActivity : AppCompatActivity() {
                 .setMessage("$problem Stream anyway?")
                 .setPositiveButton("Stream anyway") { _, _ ->
                     StreamSupport.allowLowSpace(torrentIndex, c.idx)
+                    beforeStart?.invoke()
                     openStreamPlayer(torrentIndex, c.idx, c.name, c.isVideo)
                 }
                 .setNegativeButton("Cancel", null)
@@ -7901,6 +8052,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        beforeStart?.invoke()
         openStreamPlayer(torrentIndex, c.idx, c.name, c.isVideo)
     }
 
@@ -10436,7 +10588,9 @@ class MainActivity : AppCompatActivity() {
             "txt", "srt", "ass", "ssa", "nfo", "log", "json", "xml",
             "md", "csv", "pdf", "doc", "docx", "rtf" -> "📄"
 
-            "exe", "msi", "apk", "bat", "sh", "jar", "deb", "dmg",
+            "apk" -> "📱"
+
+            "exe", "msi", "bat", "sh", "jar", "deb", "dmg",
             "run" -> "⚙️"
 
             "zip", "rar", "7z", "tar", "gz", "bz2", "xz" -> "📦"
