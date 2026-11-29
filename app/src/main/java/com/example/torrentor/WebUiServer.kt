@@ -725,6 +725,18 @@ object WebUiServer {
                     }
                 }
 
+                // Index of an added torrent by info-hash (used after adding an
+                // uploaded .torrent so the Web UI can start streaming it).
+                method == "GET" && path == "/api/torrent_index" -> {
+                    val wanted = normalizeHash(parseQueryParam(query, "hash") ?: "")
+                    val found = if (wanted.isBlank()) null else findTorrentIndexByHash(wanted)
+                    if (found != null) {
+                        sendJson(output, "{\"ok\":true,\"index\":$found}")
+                    } else {
+                        sendJson(output, "{\"ok\":false}")
+                    }
+                }
+
                 method == "GET" && path.startsWith("/stream/") ->
                     handleStreamOrDownload(path.removePrefix("/stream/"), headers["range"], false, output)
 
@@ -2266,7 +2278,7 @@ object WebUiServer {
 
         sendJson(
             output,
-            "{\"ok\":true,\"path\":${jsonString(file.absolutePath)},\"files\":${buildFilesJsonArray(fileData)}}"
+            "{\"ok\":true,\"path\":${jsonString(file.absolutePath)},\"hash\":${jsonString(uploadedHash)},\"files\":${buildFilesJsonArray(fileData)}}"
         )
     }
 
@@ -3989,7 +4001,7 @@ object WebUiServer {
 
   <div class="row">
     <div style="position:relative;flex:1;min-width:200px;display:flex;">
-      <input type="text" id="magnetInput" placeholder="Paste magnet link or hash" style="padding-right:38px;">
+      <input type="text" id="magnetInput" placeholder="Paste magnet link or hash" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding-right:38px;">
       <button type="button" id="magnetClearBtn" title="Clear" style="display:none;position:absolute;right:6px;top:50%;transform:translateY(-50%);padding:2px 9px;background:none;border:0;box-shadow:none;min-width:0;font-size:20px;font-weight:bold;line-height:1;color:#FF1744;">&times;</button>
     </div>
     <button id="addBtn">Add</button>
@@ -6948,6 +6960,7 @@ async function addMagnetByValue(magnet) {
 function openUploadFilesForPath(path, files) {
   pendingMode = 'torrent';
   pendingUploadPath = path;
+  window.__pendingTorrentHash = null;
   document.getElementById('uploadPanelTitle').textContent = 'Select files';
   renderUploadFiles(files || []);
   document.getElementById('uploadPanel').style.display = 'block';
@@ -7020,6 +7033,7 @@ document.getElementById('uploadBtn').addEventListener('click', async function() 
 
     pendingMode = 'torrent';
     pendingUploadPath = data.path;
+    window.__pendingTorrentHash = data.hash || null;
     document.getElementById('uploadPanelTitle').textContent = 'Select files';
     renderUploadFiles(data.files || []);
     document.getElementById('uploadPanel').style.display = 'block';
@@ -7034,7 +7048,8 @@ function renderUploadFiles(files) {
   window.__uploadSizes = {};
   files.forEach(function(f) { window.__uploadSizes[String(f.index)] = Number(f.size || 0); });
   const streamBtn = document.getElementById('uploadStreamBtn');
-  if (streamBtn) streamBtn.style.display = (pendingMode === 'magnet') ? '' : 'none';
+  if (streamBtn) streamBtn.style.display =
+    (pendingMode === 'magnet' || (pendingMode === 'torrent' && window.__pendingTorrentHash)) ? '' : 'none';
   const list = document.getElementById('uploadFileList');
   list.innerHTML = files.map(function(f) {
     return '<label><input type="checkbox" class="fileCheck" data-index="' + f.index +
@@ -7081,6 +7096,8 @@ async function submitUpload(selectedOnly, streamAfter) {
   }
 
   const streamIndex = pendingMagnetIndex;
+  const uploadMode = pendingMode;
+  const uploadHash = window.__pendingTorrentHash;
 
   // Stream: pick the file and answer any low-space question BEFORE the
   // torrent is added, so cancelling leaves nothing added.
@@ -7096,7 +7113,7 @@ async function submitUpload(selectedOnly, streamAfter) {
     const pick = vids.length ? vids[0] : (auds.length ? auds[0] : null);
     if (!pick) { alert('No video or audio file found to stream.'); return; }
     streamFileIndex = pick.index;
-    try {
+    if (uploadMode === 'magnet') try {
       const r = await api('/api/stream_check?index=' + streamIndex + '&file=' + pick.index);
       const d = await r.json();
       if (!d.ok) {
@@ -7122,7 +7139,7 @@ async function submitUpload(selectedOnly, streamAfter) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ path: pendingUploadPath, selected: selected,
-        sequential: (document.getElementById('uploadSeqChk') || {}).checked ? 'true' : 'false',
+        sequential: (streamAfter || (document.getElementById('uploadSeqChk') || {}).checked) ? 'true' : 'false',
         firstlast: (document.getElementById('uploadFirstLastChk') || {}).checked ? 'true' : 'false' })
     });
   }
@@ -7153,10 +7170,27 @@ async function submitUpload(selectedOnly, streamAfter) {
     if (wantFirstLast) await setPiece('firstlast');
   }
 
+  // The magnet / hash box is emptied once the torrent is really added.
+  const magnetBox = document.getElementById('magnetInput');
+  if (magnetBox) magnetBox.value = '';
+
   resetUploadState();
   refresh();
   if (callback) callback();
   if (streamAfter && streamIndex) streamTorrent(streamIndex, streamFileIndex);
+
+  // Uploaded .torrent: the torrent is added by the service a moment later,
+  // so look it up by hash, then open the same stream panel.
+  if (streamAfter && uploadMode === 'torrent' && uploadHash && streamFileIndex !== null) {
+    for (let k = 0; k < 25; k++) {
+      try {
+        const r = await api('/api/torrent_index?hash=' + encodeURIComponent(uploadHash));
+        const d = await r.json();
+        if (d.ok) { streamTorrent(d.index, streamFileIndex); break; }
+      } catch (e) {}
+      await new Promise(function(res) { setTimeout(res, 700); });
+    }
+  }
 }
 
 let pendingSubmitCallback = null;
@@ -8502,6 +8536,13 @@ setInterval(addMissingIcons, 500);
   setInterval(sync, 300);   // also covers the box being filled / emptied by code
   sync();
 })();
+
+// The browser may refill form boxes after a reload or Back; never keep an
+// old magnet / hash in the box.
+window.addEventListener('pageshow', function() {
+  const box = document.getElementById('magnetInput');
+  if (box) box.value = '';
+});
 
 // ---- "Paste from Clipboard" button (same idea as the app's) ------------
 // One tap reads the clipboard; a magnet link or an info hash goes into the
