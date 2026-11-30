@@ -1854,8 +1854,11 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
         }
 
+        val filterButtons = LinkedHashMap<String, Button>()
+
         fun makeFilterButton(name: String): Button {
             return Button(this).apply {
+                filterButtons[name] = this
                 text = if (activeFilter == name) "[$name]" else name
                 TabIcons.apply(
                     this,
@@ -1875,8 +1878,19 @@ class MainActivity : AppCompatActivity() {
                     torrentListViewPrefs().edit().putString("filter", name).apply()
                     selectedTorrents.clear()
                     selectMode = false
-                    scrollToFilterNext = true
-                    showMainScreen()
+
+                    // Only refresh what changed (button labels, the filter
+                    // title and the list) instead of rebuilding the whole
+                    // screen - the full rebuild flickered, most visibly when
+                    // the list is empty.
+                    for ((n, b) in filterButtons) {
+                        b.text = if (activeFilter == n) "[$n]" else n
+                    }
+                    filterTitle.text = "Filter: $activeFilter"
+                    updateTorrentList()
+
+                    // Same landing spot as before: the filter row.
+                    mainScrollView?.post { mainScrollView?.scrollTo(0, filterTitle.top) }
                 }
             }
         }
@@ -10887,7 +10901,20 @@ class MainActivity : AppCompatActivity() {
         // through a checkbox, so keep the bar's count in step here.
         updateSelectionBar()
 
-        listLayout.removeAllViews()
+        // The "No torrents ..." message is only redrawn when its text
+        // changes. Rebuilding it every second (the list refresh interval)
+        // made the screen flicker whenever a filter matched nothing.
+        fun showEmptyMessage(msg: String) {
+            if (listLayout.childCount == 1 && listLayout.getChildAt(0).tag == msg) return
+            listLayout.removeAllViews()
+            listLayout.addView(TextView(this).apply {
+                tag = msg
+                text = msg
+                setTextColor(Color.WHITE)
+                textSize = 16f
+                setPadding(0, 24, 0, 0)
+            })
+        }
 
         val cachedStatus = lastStatusText
         val reuse = reuseStatusOnce && cachedStatus != null
@@ -10916,12 +10943,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (status == "No torrents" || status == "Engine not ready") {
-            listLayout.addView(TextView(this).apply {
-                text = status
-                setTextColor(Color.WHITE)
-                textSize = 16f
-                setPadding(0, 24, 0, 0)
-            })
+            showEmptyMessage(status)
             return
         }
 
@@ -10934,18 +10956,17 @@ class MainActivity : AppCompatActivity() {
         )
 
         if (filteredLines.isEmpty()) {
-            listLayout.addView(TextView(this).apply {
-                text = if (trackerFilter != null) {
+            showEmptyMessage(
+                if (trackerFilter != null) {
                     "No torrents in $activeFilter for this tracker"
                 } else {
                     "No torrents in $activeFilter"
                 }
-                setTextColor(Color.WHITE)
-                textSize = 16f
-                setPadding(0, 24, 0, 0)
-            })
+            )
             return
         }
+
+        listLayout.removeAllViews()
 
         for (item in filteredLines) {
             val position = item.index
