@@ -2338,6 +2338,7 @@ class MainActivity : AppCompatActivity() {
         }
         // Amber refresh icon in the top-right corner, drawn over the bar so it
         // does not move the speed block or the three dots.
+        var refreshLabelRef: TextView? = null
         val refreshIcon = TextView(this).apply {
             text = "\u21BB"
             textSize = 36f
@@ -2350,10 +2351,14 @@ class MainActivity : AppCompatActivity() {
             // then goes back to amber.
             setOnTouchListener { v, ev ->
                 when (ev.actionMasked) {
-                    android.view.MotionEvent.ACTION_DOWN -> (v as TextView).setTextColor(Color.WHITE)
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        (v as TextView).setTextColor(Color.WHITE)
+                        refreshLabelRef?.setTextColor(Color.WHITE)
+                    }
                     android.view.MotionEvent.ACTION_UP,
                     android.view.MotionEvent.ACTION_CANCEL -> v.postDelayed({
                         (v as TextView).setTextColor(Color.parseColor("#FFB300"))
+                        refreshLabelRef?.setTextColor(Color.parseColor("#FFB300"))
                     }, 600L)
                 }
                 false
@@ -2365,6 +2370,56 @@ class MainActivity : AppCompatActivity() {
                 updateTorrentList()
             }
         }
+        // "Refresh" text right next to the icon (tapping it refreshes too).
+        val refreshLabel = TextView(this).apply {
+            text = "Refresh"
+            textSize = 13f
+            setTextColor(Color.parseColor("#FFB300"))
+            maxLines = 1
+            includeFontPadding = false
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            elevation = 16f
+            // Same colour feedback as the icon: white while pressed and during
+            // the spin, then back to amber (the icon turns white with it).
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        (v as TextView).setTextColor(Color.WHITE)
+                        refreshIcon.setTextColor(Color.WHITE)
+                    }
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> v.postDelayed({
+                        (v as TextView).setTextColor(Color.parseColor("#FFB300"))
+                        refreshIcon.setTextColor(Color.parseColor("#FFB300"))
+                    }, 600L)
+                }
+                false
+            }
+            setOnClickListener { refreshIcon.performClick() }
+        }
+        refreshLabelRef = refreshLabel
+        val refreshGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            // Must be raised itself: the title bar has elevation 12, so a
+            // group left at 0 is drawn underneath it (children's own
+            // elevation only orders them inside this group).
+            elevation = 16f
+            val dp = resources.displayMetrics.density
+            addView(
+                refreshIcon,
+                LinearLayout.LayoutParams((60 * dp).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT)
+            )
+            addView(
+                refreshLabel,
+                LinearLayout.LayoutParams((58 * dp).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    // Pull the text closer to the icon (the icon does not move).
+                    marginStart = (-12 * dp).toInt()
+                    // A bit lower than the icon's top line.
+                    topMargin = (7 * dp).toInt()
+                }
+            )
+        }
         val titleHolder = android.widget.FrameLayout(this).apply {
             addView(
                 titleBar,
@@ -2375,16 +2430,17 @@ class MainActivity : AppCompatActivity() {
             )
             val dpx = resources.displayMetrics.density
             addView(
-                refreshIcon,
+                refreshGroup,
                 android.widget.FrameLayout.LayoutParams(
-                    (60 * dpx).toInt(),
+                    (118 * dpx).toInt(),
                     android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
                     android.view.Gravity.TOP or android.view.Gravity.END
                 ).apply {
                     topMargin = (3 * dpx).toInt()
-                    // Centre of the icon sits right above the letter s of B/s,
-                    // about 38.5% of the screen width from the right edge.
-                    marginEnd = (resources.displayMetrics.widthPixels * 0.385f - 30 * dpx).toInt().coerceAtLeast(0)
+                    // The icon stays where it was (centre right above the
+                    // letter s of B/s, ~38.5% of the screen width from the
+                    // right edge); the text now sits to its right.
+                    marginEnd = (resources.displayMetrics.widthPixels * 0.385f - 30 * dpx - 58 * dpx).toInt().coerceAtLeast(0)
                 }
             )
             // Small tracker symbol with "Tracker Host" under the three lines.
