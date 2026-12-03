@@ -291,28 +291,168 @@ object UpdateChecker {
         dialog.show()
     }
 
-    // Manual "Check for updates" with nothing newer: a small modern card
-    // closed with OK.
+    // Manual "Check for updates" with nothing newer: same modern look as the
+    // What's new pop-up - gradient header, green tick, version badge, OK.
     private fun showUpToDateDialog(activity: Activity, installed: String) {
         val dialog = android.app.Dialog(activity)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val white = android.graphics.Color.WHITE
+        val matchW = android.widget.LinearLayout.LayoutParams.MATCH_PARENT
+        val wrapH = android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
 
-        val panel = card(activity)
-        panel.addView(iconCircle(activity, android.widget.ImageView(activity).apply {
-            setImageResource(R.drawable.ic_autorefresh)
-            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+        val panel = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                // Square grey box with a white outline.
+                setColor(android.graphics.Color.parseColor("#3E4147"))
+                cornerRadius = 0f
+                setStroke(px(activity, 2), android.graphics.Color.WHITE)
+            }
             setPadding(px(activity, 14), px(activity, 14), px(activity, 14), px(activity, 14))
-        }))
-        panel.addView(titleRow(activity))
-        panel.addView(android.widget.TextView(activity).apply {
-            text = "You're up to date with version (v$installed)."
-            setTextColor(AMBER)
-            textSize = 16f
+        }
+
+        // Gradient header with the planet and the app name.
+        val hero = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    android.graphics.Color.parseColor("#7C4DDB"),
+                    android.graphics.Color.parseColor("#26A69A")
+                )
+            ).apply { cornerRadius = px(activity, 22).toFloat() }
+            setPadding(px(activity, 18), px(activity, 16), px(activity, 18), px(activity, 16))
+        }
+        hero.addView(
+            android.widget.ImageView(activity).apply {
+                setImageResource(R.drawable.notif_planet)
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            },
+            android.widget.LinearLayout.LayoutParams(px(activity, 52), px(activity, 52)).apply {
+                rightMargin = px(activity, 14)
+            }
+        )
+        val heroText = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+        heroText.addView(android.widget.TextView(activity).apply {
+            text = "TorrentOr"
+            setTextColor(white)
+            textSize = 24f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+        })
+        heroText.addView(android.widget.TextView(activity).apply {
+            text = "Update check"
+            setTextColor(android.graphics.Color.parseColor("#E8EEFF"))
+            textSize = 13f
+        })
+        hero.addView(heroText, android.widget.LinearLayout.LayoutParams(0, wrapH, 1f))
+        hero.addView(android.widget.TextView(activity).apply {
+            text = "v$installed"
+            setTextColor(white)
+            textSize = 14f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(px(activity, 14), px(activity, 6), px(activity, 14), px(activity, 6))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(android.graphics.Color.argb(40, 255, 255, 255))
+                cornerRadius = px(activity, 20).toFloat()
+                setStroke(px(activity, 1), white)
+            }
+        })
+        panel.addView(hero, android.widget.LinearLayout.LayoutParams(matchW, wrapH))
+
+        // Green tick circle and the message.
+        val tick = android.widget.TextView(activity).apply {
+            text = "\u2713"
+            setTextColor(android.graphics.Color.parseColor("#0E121A"))
+            textSize = 30f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = android.view.Gravity.CENTER
-            setPadding(0, px(activity, 10), 0, px(activity, 20))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(GREEN)
+            }
+        }
+        panel.addView(
+            tick,
+            android.widget.LinearLayout.LayoutParams(px(activity, 64), px(activity, 64)).apply {
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                topMargin = px(activity, 22)
+            }
+        )
+        panel.addView(android.widget.TextView(activity).apply {
+            text = "You're up to date"
+            setTextColor(white)
+            textSize = 22f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, px(activity, 14), 0, px(activity, 4))
+        })
+        panel.addView(android.widget.TextView(activity).apply {
+            text = "You have the newest version (v$installed)."
+            setTextColor(AMBER)
+            textSize = 15f
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 0, 0, px(activity, 22))
         })
         panel.addView(pillButton(activity, "OK") { dialog.dismiss() })
-        showCard(activity, dialog, panel)
+
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+            )
+            setDimAmount(0.65f)
+            setLayout(
+                (activity.resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                android.view.WindowManager.LayoutParams.WRAP_CONTENT
+            )
+        }
+        dialog.show()
+    }
+
+    // One block of release notes: a heading with its list of changes.
+    private class NoteSection(val title: String, val items: ArrayList<String>)
+
+    // Release notes are Markdown. Headings (# ..., **New**, "New:", ...) start
+    // a section; bullet or plain lines under it are its items. Notes without
+    // any heading become one "Changes" section.
+    private fun parseSections(md: String): List<NoteSection> {
+        val sections = ArrayList<NoteSection>()
+        var current: NoteSection? = null
+        for (raw in md.replace("\r", "").lines()) {
+            var line = raw.trim()
+            if (line.isEmpty() || line.startsWith("```") || line == "---" || line == "***") continue
+            val isHeading = line.startsWith("#") ||
+                (line.startsWith("**") && line.endsWith("**") && line.length > 4) ||
+                (line.endsWith(":") && !line.startsWith("-") && !line.startsWith("*") && line.length < 40)
+            line = line.trimStart('#').trim()
+            line = line.replace(Regex("""^[*+-]\s+"""), "")
+            line = line.replace(Regex("""\[([^\]]*)\]\([^)]*\)"""), "$1")
+            line = line.replace("**", "").replace("__", "").replace("`", "").trimEnd(':').trim()
+            if (line.isEmpty()) continue
+            if (isHeading) {
+                current = NoteSection(line, ArrayList()).also { sections.add(it) }
+            } else {
+                if (current == null) current = NoteSection("Changes", ArrayList()).also { sections.add(it) }
+                current.items.add(line)
+            }
+        }
+        // A heading with nothing under it is not worth a card.
+        return sections.filter { it.items.isNotEmpty() }
+    }
+
+    private fun sectionColor(title: String): Int {
+        val t = title.lowercase()
+        return when {
+            t.contains("new") || t.contains("add") || t.contains("feature") ->
+                android.graphics.Color.parseColor("#8BC34A")
+            t.contains("fix") || t.contains("bug") -> android.graphics.Color.parseColor("#FFC107")
+            t.contains("improv") || t.contains("change") || t.contains("update") || t.contains("enhanc") ->
+                android.graphics.Color.parseColor("#4FD1C5")
+            else -> android.graphics.Color.parseColor("#B794F6")
+        }
     }
 
     private fun showDialog(
@@ -324,83 +464,181 @@ object UpdateChecker {
         val version = r.tag.removePrefix("v").removePrefix("V")
         val dialog = android.app.Dialog(activity)
         dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
+        val white = android.graphics.Color.WHITE
+        val matchW = android.widget.LinearLayout.LayoutParams.MATCH_PARENT
+        val wrapH = android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
 
-        val panel = card(activity)
+        val panel = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                // Square grey box with a white outline.
+                setColor(android.graphics.Color.parseColor("#3E4147"))
+                cornerRadius = 0f
+                setStroke(px(activity, 2), android.graphics.Color.WHITE)
+            }
+            setPadding(px(activity, 14), px(activity, 14), px(activity, 14), px(activity, 12))
+        }
 
-        panel.addView(iconCircle(activity, android.widget.ImageView(activity).apply {
-            setImageResource(R.drawable.ic_autorefresh)
-            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-            setPadding(px(activity, 14), px(activity, 14), px(activity, 14), px(activity, 14))
-        }))
-        panel.addView(titleRow(activity))
+        val sections = parseSections(r.notes)
 
-        panel.addView(android.widget.TextView(activity).apply {
-            text = "Dear user, this app has a new version v" + version +
-                " please update it now for the best experience. Thanks for understanding."
-            setTextColor(AMBER)
-            textSize = 16f
-            gravity = android.view.Gravity.CENTER
-            setPadding(0, px(activity, 10), 0, px(activity, 14))
-        })
-
-        panel.addView(android.widget.TextView(activity).apply {
-            text = "WHAT'S NEW"
-            setTextColor(GREEN)
-            textSize = 12f
+        // ---- Gradient header: planet, "What's new", version, count chips ----
+        val hero = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                intArrayOf(
+                    android.graphics.Color.parseColor("#7C4DDB"),
+                    android.graphics.Color.parseColor("#26A69A")
+                )
+            ).apply { cornerRadius = px(activity, 22).toFloat() }
+            setPadding(px(activity, 18), px(activity, 16), px(activity, 18), px(activity, 16))
+        }
+        val heroTop = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+        }
+        heroTop.addView(
+            android.widget.ImageView(activity).apply {
+                setImageResource(R.drawable.notif_planet)
+                scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            },
+            android.widget.LinearLayout.LayoutParams(px(activity, 52), px(activity, 52)).apply {
+                rightMargin = px(activity, 14)
+            }
+        )
+        val heroText = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+        }
+        heroText.addView(android.widget.TextView(activity).apply {
+            text = "What's new"
+            setTextColor(white)
+            textSize = 24f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
-            letterSpacing = 0.1f
-            setPadding(px(activity, 4), 0, 0, px(activity, 6))
-            layoutParams = android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
-            )
         })
+        heroText.addView(android.widget.TextView(activity).apply {
+            text = "TorrentOr v$version  •  you have v$installed"
+            setTextColor(android.graphics.Color.parseColor("#E8EEFF"))
+            textSize = 13f
+        })
+        heroTop.addView(heroText)
+        hero.addView(heroTop)
 
-        val notesText = plainNotes(r.notes).ifEmpty { "No release notes." }
-        val scroll = android.widget.ScrollView(activity).apply {
-            isVerticalScrollBarEnabled = false
-            overScrollMode = android.view.View.OVER_SCROLL_NEVER
-            addView(android.widget.TextView(activity).apply {
-                text = notesText
-                setTextColor(AMBER)
-                textSize = 14f
-                setLineSpacing(0f, 1.15f)
+        val chipRow = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            setPadding(0, px(activity, 12), 0, 0)
+        }
+        for (s in sections.take(4)) {
+            chipRow.addView(android.widget.TextView(activity).apply {
+                text = s.items.size.toString() + " " + s.title.lowercase()
+                setTextColor(white)
+                textSize = 12f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                setPadding(px(activity, 12), px(activity, 5), px(activity, 12), px(activity, 5))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.argb(40, 255, 255, 255))
+                    cornerRadius = px(activity, 20).toFloat()
+                    setStroke(px(activity, 1), white)
+                }
+                layoutParams = android.widget.LinearLayout.LayoutParams(wrapH, wrapH).apply {
+                    rightMargin = px(activity, 8)
+                }
             })
         }
-        val notesBox = android.widget.FrameLayout(activity).apply {
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(android.graphics.Color.parseColor("#0D1016"))
-                cornerRadius = px(activity, 16).toFloat()
-                setStroke(px(activity, 1), android.graphics.Color.parseColor("#1D232D"))
-            }
-            setPadding(px(activity, 14), px(activity, 12), px(activity, 14), px(activity, 12))
-            addView(scroll)
+        if (sections.isNotEmpty()) hero.addView(chipRow)
+        panel.addView(hero, android.widget.LinearLayout.LayoutParams(matchW, wrapH))
+
+        // ---- Big scrolling list of section cards ----
+        val list = android.widget.LinearLayout(activity).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            setPadding(0, px(activity, 12), 0, px(activity, 12))
         }
-        // Cap the notes height so the buttons always stay on screen.
-        val cap = px(activity, 160)
-        scroll.viewTreeObserver.addOnGlobalLayoutListener(object :
-            android.view.ViewTreeObserver.OnGlobalLayoutListener {
-            override fun onGlobalLayout() {
-                if (scroll.height > cap) {
-                    scroll.layoutParams = scroll.layoutParams.apply { height = cap }
+        if (sections.isEmpty()) {
+            list.addView(android.widget.TextView(activity).apply {
+                text = "No release notes."
+                setTextColor(MUTED)
+                textSize = 15f
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, px(activity, 24), 0, px(activity, 24))
+            })
+        }
+        for (s in sections) {
+            val col = sectionColor(s.title)
+            val cardBox = android.widget.LinearLayout(activity).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.parseColor("#2C2E33"))
+                    cornerRadius = px(activity, 20).toFloat()
+                    setStroke(px(activity, 1), android.graphics.Color.parseColor("#5A5E66"))
                 }
+                setPadding(px(activity, 16), px(activity, 14), px(activity, 16), px(activity, 10))
             }
-        })
-        panel.addView(
-            notesBox,
-            android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+            val head = android.widget.LinearLayout(activity).apply {
+                orientation = android.widget.LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                setPadding(0, 0, 0, px(activity, 8))
+            }
+            head.addView(
+                android.view.View(activity).apply {
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                        setColor(col)
+                    }
+                },
+                android.widget.LinearLayout.LayoutParams(px(activity, 14), px(activity, 14)).apply {
+                    rightMargin = px(activity, 10)
+                }
             )
-        )
+            head.addView(android.widget.TextView(activity).apply {
+                text = s.title
+                setTextColor(white)
+                textSize = 17f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+            })
+            cardBox.addView(head)
+            for (item in s.items) {
+                val row = android.widget.LinearLayout(activity).apply {
+                    orientation = android.widget.LinearLayout.HORIZONTAL
+                    setPadding(0, px(activity, 4), 0, px(activity, 4))
+                }
+                row.addView(android.widget.TextView(activity).apply {
+                    text = "✓"
+                    setTextColor(col)
+                    textSize = 15f
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                    setPadding(0, 0, px(activity, 10), 0)
+                })
+                row.addView(android.widget.TextView(activity).apply {
+                    text = item
+                    setTextColor(android.graphics.Color.parseColor("#E2E7EE"))
+                    textSize = 15f
+                    setLineSpacing(0f, 1.1f)
+                }, android.widget.LinearLayout.LayoutParams(0, wrapH, 1f))
+                cardBox.addView(row)
+            }
+            list.addView(
+                cardBox,
+                android.widget.LinearLayout.LayoutParams(matchW, wrapH).apply {
+                    bottomMargin = px(activity, 10)
+                }
+            )
+        }
+
+        val scroll = android.widget.ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = android.view.View.OVER_SCROLL_NEVER
+            addView(list)
+        }
+        // The notes take all the space between the header and the buttons.
+        panel.addView(scroll, android.widget.LinearLayout.LayoutParams(matchW, 0, 1f))
 
         val scrollHint = android.widget.TextView(activity).apply {
-            text = "SCROLL TO BOTTOM TO SEE FULL RELEASE NOTES"
-            setTextColor(AMBER)
+            text = "SCROLL FOR MORE"
+            setTextColor(MUTED)
             textSize = 10f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
+            letterSpacing = 0.1f
             gravity = android.view.Gravity.CENTER
-            setPadding(0, px(activity, 8), 0, 0)
+            setPadding(0, 0, 0, px(activity, 6))
             visibility = android.view.View.GONE
         }
         panel.addView(scrollHint)
@@ -409,7 +647,7 @@ object UpdateChecker {
             val canScroll = child.height > scroll.height
             val atBottom = scroll.scrollY + scroll.height >= child.height - px(activity, 4)
             scrollHint.visibility =
-                if (canScroll && !atBottom) android.view.View.VISIBLE else android.view.View.GONE
+                if (canScroll && !atBottom) android.view.View.VISIBLE else android.view.View.INVISIBLE
         }
         scroll.viewTreeObserver.addOnGlobalLayoutListener { updateScrollHint() }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> updateScrollHint() }
@@ -418,20 +656,16 @@ object UpdateChecker {
             pillButton(activity, "DOWNLOAD NOW") {
                 dialog.dismiss()
                 try {
-                    activity.startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse(r.url))
-                    )
+                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.url)))
                 } catch (_: Throwable) {
                     Toast.makeText(activity, "Couldn't open the download page.", Toast.LENGTH_SHORT).show()
                 }
-            }.also {
-                (it.layoutParams as android.widget.LinearLayout.LayoutParams).topMargin = px(activity, 16)
             }
         )
 
         val row = android.widget.LinearLayout(activity).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
-            setPadding(0, px(activity, 6), 0, 0)
+            setPadding(0, px(activity, 4), 0, 0)
         }
         fun smallLink(label: String, onClick: () -> Unit) = android.widget.TextView(activity).apply {
             text = label
@@ -440,12 +674,10 @@ object UpdateChecker {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             letterSpacing = 0.05f
             gravity = android.view.Gravity.CENTER
-            setPadding(0, px(activity, 10), 0, px(activity, 10))
+            setPadding(0, px(activity, 10), 0, px(activity, 8))
             isClickable = true
             setOnClickListener { onClick() }
-            layoutParams = android.widget.LinearLayout.LayoutParams(
-                0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-            )
+            layoutParams = android.widget.LinearLayout.LayoutParams(0, wrapH, 1f)
         }
         row.addView(smallLink("SKIP THIS VERSION") {
             prefs.edit().putString("skipped_version", r.tag).apply()
@@ -454,7 +686,19 @@ object UpdateChecker {
         row.addView(smallLink("LATER") { dialog.dismiss() })
         panel.addView(row)
 
-        showCard(activity, dialog, panel)
+        // Tall card: about 88% of the screen height, so the list is big.
+        dialog.setContentView(panel)
+        dialog.window?.apply {
+            setBackgroundDrawable(
+                android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+            )
+            setDimAmount(0.65f)
+            setLayout(
+                (activity.resources.displayMetrics.widthPixels * 0.94f).toInt(),
+                (activity.resources.displayMetrics.heightPixels * 0.88f).toInt()
+            )
+        }
+        dialog.show()
     }
 
     // Release notes are Markdown; show them as clean plain lines.

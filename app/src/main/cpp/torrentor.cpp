@@ -328,10 +328,130 @@ static std::string mergedTrackersPath(const std::string& hash) {
     return g_resumeDir + "/" + hash + ".trackers";
 }
 
+// Trackers the user removed by hand, one URL per line. Trackers are not
+// restored from .fastresume, so without this a removed tracker that came
+// from the .torrent / magnet would return after a restart.
+static std::string removedTrackersPath(const std::string& hash) {
+    return g_resumeDir + "/" + hash + ".removedtrackers";
+}
+
+// Peers the user added by hand, one "ip<TAB>port" per line. libtorrent does
+// not keep them in .fastresume, so they are put back whenever the torrent is
+// re-added (they are only connection hints, the peers may be offline).
+static std::string manualPeersPath(const std::string& hash) {
+    return g_resumeDir + "/" + hash + ".peers";
+}
+
+static void saveManualPeer(const std::string& hash, const std::string& ip, int port) {
+    try {
+        if (g_resumeDir.empty() || !isSafeHashName(hash)) return;
+        std::string entry = ip + "\t" + std::to_string(port);
+        std::vector<std::string> lines;
+        {
+            std::ifstream in(manualPeersPath(hash));
+            std::string line;
+            while (std::getline(in, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (!line.empty() && line != entry) lines.push_back(line);
+            }
+        }
+        lines.push_back(entry);
+        while (lines.size() > 200) lines.erase(lines.begin());
+        std::ofstream out(manualPeersPath(hash), std::ios::trunc);
+        for (const auto& l : lines) out << l << "\n";
+    } catch (...) {}
+}
+
+static void applyManualPeers(lt::add_torrent_params& params, const std::string& hash) {
+    try {
+        std::ifstream in(manualPeersPath(hash));
+        if (!in) return;
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            int port = std::atoi(line.substr(tab + 1).c_str());
+            if (port < 1 || port > 65535) continue;
+            lt::error_code ec;
+            auto addr = lt::make_address(line.substr(0, tab), ec);
+            if (ec) continue;
+            params.peers.push_back(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
+        }
+    } catch (...) {}
+}
+
+// Rewrites a small tracker list file without the lines for 'url'.
+// tabFormat: lines are "tier<TAB>url" (the merged-trackers file).
+static void removeUrlFromTrackerFile(const std::string& path, const std::string& url, bool tabFormat) {
+    try {
+        std::ifstream in(path);
+        if (!in) return;
+        std::vector<std::string> keep;
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            std::string u = line;
+            if (tabFormat) {
+                size_t tab = line.find('\t');
+                if (tab == std::string::npos) continue;
+                u = line.substr(tab + 1);
+            }
+            if (u == url || u.empty()) continue;
+            keep.push_back(line);
+        }
+        in.close();
+        if (keep.empty()) {
+            std::remove(path.c_str());
+        } else {
+            std::ofstream out(path, std::ios::trunc);
+            for (const auto& k : keep) out << k << '\n';
+        }
+    } catch (...) {}
+}
+
+// URLs that were merged in from another torrent / magnet link. They are
+// kept in .trackers too (so they survive a restart) but are listed here as
+// well so they can be told apart from trackers the user typed in.
+static std::string mergedOnlyPath(const std::string& hash) {
+    return g_resumeDir + "/" + hash + ".mergedonly";
+}
+
+// URLs the user typed in by hand, from the .trackers file minus the merged
+// ones. Only these may be removed; trackers that came with the torrent or
+// were merged from another torrent / magnet may not.
+static std::set<std::string> userAddedTrackerUrls(const std::string& hash) {
+    std::set<std::string> urls;
+    if (g_resumeDir.empty() || !isSafeHashName(hash)) return urls;
+    try {
+        std::ifstream in(mergedTrackersPath(hash));
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            size_t tab = line.find('\t');
+            if (tab == std::string::npos) continue;
+            std::string u = line.substr(tab + 1);
+            if (!u.empty()) urls.insert(u);
+        }
+    } catch (...) {}
+    try {
+        std::ifstream in(mergedOnlyPath(hash));
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            urls.erase(line);
+        }
+    } catch (...) {}
+    return urls;
+}
+
 static void deleteResumeFile(const std::string& hash) {
     if (g_resumeDir.empty() || !isSafeHashName(hash)) return;
     std::remove(resumeFilePath(hash).c_str());
     std::remove(mergedTrackersPath(hash).c_str());
+    std::remove(removedTrackersPath(hash).c_str());
+    std::remove(mergedOnlyPath(hash).c_str());
+    std::remove(manualPeersPath(hash).c_str());
 }
 
 static bool resumeFileExists(const std::string& hash) {
@@ -382,6 +502,42 @@ static void applyMergedTrackers(lt::add_torrent_params& params, const std::strin
     }
 }
 
+static void applyRemovedTrackers(lt::add_torrent_params& params, const std::string& hash) {
+    try {
+        std::ifstream in(removedTrackersPath(hash));
+        if (!in) return;
+
+        std::set<std::string> removed;
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            if (!line.empty()) removed.insert(line);
+        }
+        if (removed.empty()) return;
+
+        if (params.ti) {
+            std::vector<lt::announce_entry> keep;
+            for (const auto& t : params.ti->trackers()) {
+                if (removed.count(t.url) == 0) keep.push_back(t);
+            }
+            params.ti->clear_trackers();
+            for (const auto& e : keep) params.ti->add_tracker(e.url, e.tier);
+        }
+
+        std::vector<std::string> nt;
+        std::vector<int> ntier;
+        for (size_t k = 0; k < params.trackers.size(); k++) {
+            if (removed.count(params.trackers[k]) > 0) continue;
+            nt.push_back(params.trackers[k]);
+            ntier.push_back(k < params.tracker_tiers.size() ? params.tracker_tiers[k] : 0);
+        }
+        params.trackers = nt;
+        params.tracker_tiers = ntier;
+    } catch (...) {
+        // Best effort.
+    }
+}
+
 // Copies only "what we already have" from the saved resume data into the
 // params about to be added. Deliberately NOT copied: save path, flags,
 // file/piece priorities (the app re-applies its own saved selection), and
@@ -391,6 +547,8 @@ static void applyResumeData(lt::add_torrent_params& params, const std::string& h
     if (g_resumeDir.empty() || !isSafeHashName(hash)) return;
 
     applyMergedTrackers(params, hash);
+    applyRemovedTrackers(params, hash);
+    applyManualPeers(params, hash);
 
     try {
         std::ifstream in(resumeFilePath(hash), std::ios::binary);
@@ -3228,6 +3386,8 @@ Java_com_example_torrentor_TorrentNative_mergeTorrentTrackers(
                 if (!g_resumeDir.empty() && isSafeHashName(fileHash)) {
                     std::ofstream out(mergedTrackersPath(fileHash), std::ios::app);
                     out << static_cast<int>(entry.tier) << '\t' << item.first << '\n';
+                    std::ofstream outMerged(mergedOnlyPath(fileHash), std::ios::app);
+                    outMerged << item.first << '\n';
                 }
             } catch (...) {
             }
@@ -3243,6 +3403,270 @@ Java_com_example_torrentor_TorrentNative_mergeTorrentTrackers(
     catch (...) {
         return env->NewStringUTF("ERROR|Could not merge trackers");
     }
+}
+
+// Add a tracker URL by hand. "OK", "EXISTS" or "ERROR|message".
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_addTorrentTracker(
+        JNIEnv* env,
+        jobject,
+        jstring hashValue,
+        jstring urlValue)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    try {
+        std::string hash = normalizeHash(toString(env, hashValue));
+        std::string url = toString(env, urlValue);
+
+        while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front()))) url.erase(url.begin());
+        while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) url.pop_back();
+
+        bool okScheme =
+                url.rfind("udp://", 0) == 0 || url.rfind("http://", 0) == 0 ||
+                url.rfind("https://", 0) == 0 || url.rfind("ws://", 0) == 0 ||
+                url.rfind("wss://", 0) == 0;
+
+        if (!okScheme || url.size() < 10) {
+            return env->NewStringUTF("ERROR|Use a full tracker address such as udp://host:port/announce");
+        }
+
+        lt::torrent_handle handle = findHandleByHash(hash);
+
+        if (!handle.is_valid()) {
+            return env->NewStringUTF("ERROR|Torrent is not in the session");
+        }
+
+        auto norm = [](std::string u) {
+            for (auto& c : u) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            while (!u.empty() && u.back() == '/') u.pop_back();
+            return u;
+        };
+
+        int maxTier = 0;
+        for (const auto& t : handle.trackers()) {
+            if (norm(t.url) == norm(url)) {
+                return env->NewStringUTF("EXISTS");
+            }
+            if (static_cast<int>(t.tier) > maxTier) maxTier = static_cast<int>(t.tier);
+        }
+
+        lt::announce_entry entry(url);
+        int tier = maxTier + 1;
+        entry.tier = static_cast<std::uint8_t>(tier > 255 ? 255 : tier);
+        handle.add_tracker(entry);
+        handle.force_reannounce();
+
+        try {
+            std::string fileHash = getHashFromHandle(handle);
+            if (!g_resumeDir.empty() && isSafeHashName(fileHash)) {
+                removeUrlFromTrackerFile(removedTrackersPath(fileHash), url, false);
+                std::ofstream out(mergedTrackersPath(fileHash), std::ios::app);
+                out << static_cast<int>(entry.tier) << '\t' << url << '\n';
+            }
+        } catch (...) {}
+
+        return env->NewStringUTF("OK");
+    }
+    catch (...) {
+        return env->NewStringUTF("ERROR|Could not add the tracker");
+    }
+}
+
+// Remove one tracker (exact URL as listed). "OK" or "ERROR|message".
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_removeTorrentTracker(
+        JNIEnv* env,
+        jobject,
+        jstring hashValue,
+        jstring urlValue)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    try {
+        std::string hash = normalizeHash(toString(env, hashValue));
+        std::string url = toString(env, urlValue);
+
+        lt::torrent_handle handle = findHandleByHash(hash);
+
+        if (!handle.is_valid()) {
+            return env->NewStringUTF("ERROR|Torrent is not in the session");
+        }
+
+        {
+            std::string ownHash = getHashFromHandle(handle);
+            if (userAddedTrackerUrls(ownHash).count(url) == 0) {
+                return env->NewStringUTF("ERROR|Only trackers you added yourself can be removed");
+            }
+        }
+
+        std::vector<lt::announce_entry> keep;
+        bool found = false;
+
+        for (const auto& t : handle.trackers()) {
+            if (t.url == url) {
+                found = true;
+            } else {
+                keep.push_back(t);
+            }
+        }
+
+        if (!found) {
+            return env->NewStringUTF("ERROR|Tracker not found");
+        }
+
+        handle.replace_trackers(keep);
+
+        try {
+            std::string fileHash = getHashFromHandle(handle);
+            if (!g_resumeDir.empty() && isSafeHashName(fileHash)) {
+                removeUrlFromTrackerFile(mergedTrackersPath(fileHash), url, true);
+                std::ofstream out(removedTrackersPath(fileHash), std::ios::app);
+                out << url << '\n';
+            }
+        } catch (...) {}
+
+        return env->NewStringUTF("OK");
+    }
+    catch (...) {
+        return env->NewStringUTF("ERROR|Could not remove the tracker");
+    }
+}
+
+// Trackers the user added by hand, one URL per line.
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_getTorrentUserTrackerUrls(
+        JNIEnv* env,
+        jobject,
+        jint index)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    std::string out;
+    int i = index - 1;
+
+    if (i >= 0 && i < static_cast<int>(g_handles.size())) {
+        auto handle = g_handles[i];
+        if (handle.is_valid()) {
+            try {
+                for (const auto& u : userAddedTrackerUrls(getHashFromHandle(handle))) {
+                    out += u;
+                    out += "\n";
+                }
+            } catch (...) {}
+        }
+    }
+
+    return env->NewStringUTF(out.c_str());
+}
+
+// One tracker URL per line (real trackers only, not DHT/PeX/LSD).
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_getTorrentTrackerUrls(
+        JNIEnv* env,
+        jobject,
+        jint index)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    std::string out;
+    int i = index - 1;
+
+    if (i >= 0 && i < static_cast<int>(g_handles.size())) {
+        auto handle = g_handles[i];
+        if (handle.is_valid()) {
+            try {
+                for (const auto& t : handle.trackers()) {
+                    out += t.url;
+                    out += "\n";
+                }
+            } catch (...) {}
+        }
+    }
+
+    return env->NewStringUTF(out.c_str());
+}
+
+// Connect to a peer by hand. "OK" or "ERROR|message".
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_addTorrentPeer(
+        JNIEnv* env,
+        jobject,
+        jstring hashValue,
+        jstring ipValue,
+        jint port)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    try {
+        std::string hash = normalizeHash(toString(env, hashValue));
+        std::string ip = toString(env, ipValue);
+
+        lt::torrent_handle handle = findHandleByHash(hash);
+
+        if (!handle.is_valid()) {
+            return env->NewStringUTF("ERROR|Torrent is not in the session");
+        }
+
+        if (port < 1 || port > 65535) {
+            return env->NewStringUTF("ERROR|Port must be 1-65535");
+        }
+
+        lt::error_code ec;
+        auto addr = lt::make_address(ip, ec);
+
+        if (ec) {
+            return env->NewStringUTF("ERROR|Not a valid IP address");
+        }
+
+        handle.connect_peer(lt::tcp::endpoint(addr, static_cast<unsigned short>(port)));
+        saveManualPeer(hash, ip, static_cast<int>(port));
+
+        return env->NewStringUTF("OK");
+    }
+    catch (...) {
+        return env->NewStringUTF("ERROR|Could not add the peer");
+    }
+}
+
+// "name\ncontentPath" for the copy buttons (content path = save folder +
+// torrent name, a folder for multi-file torrents, the file for single-file).
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_getTorrentCopyInfo(
+        JNIEnv* env,
+        jobject,
+        jint index)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    std::string name;
+    std::string content;
+    int i = index - 1;
+
+    if (i >= 0 && i < static_cast<int>(g_handles.size())) {
+        auto handle = g_handles[i];
+        if (handle.is_valid()) {
+            try {
+                lt::torrent_status st = handle.status(
+                        lt::torrent_handle::query_name | lt::torrent_handle::query_save_path);
+                name = st.name;
+                if (!name.empty() && !st.save_path.empty()) {
+                    content = st.save_path;
+                    if (content.back() != '/') content += '/';
+                    content += name;
+                }
+            } catch (...) {}
+        }
+    }
+
+    std::string out = name + "\n" + content;
+    return env->NewStringUTF(out.c_str());
 }
 
 extern "C"

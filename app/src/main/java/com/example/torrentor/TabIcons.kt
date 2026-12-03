@@ -63,6 +63,28 @@ object TabIcons {
             f("M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z", "#42A5F5"),
             f("M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z", "#1E88E5")
         ),
+        "addpeer" to listOf(
+            f("M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z", "#42A5F5"),
+            f("M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z", "#1E88E5"),
+            f("M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z", "#66BB6A"),
+            s("M18 13.2v5.6", "#FFFFFF", 1.9f),
+            s("M15.2 16h5.6", "#FFFFFF", 1.9f)
+        ),
+        "addtracker" to listOf(
+            f("M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z", "#EF5350"),
+            f("M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z", "#FFFFFF"),
+            f("M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z", "#EF5350"),
+            f("M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z", "#66BB6A"),
+            s("M18 15.2v5.6", "#FFFFFF", 1.9f),
+            s("M15.2 18h5.6", "#FFFFFF", 1.9f)
+        ),
+        "removetracker" to listOf(
+            f("M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z", "#EF5350"),
+            f("M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z", "#FFFFFF"),
+            f("M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z", "#EF5350"),
+            f("M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z", "#B71C1C"),
+            s("M15.2 18h5.6", "#FFFFFF", 1.9f)
+        ),
         "trackers" to listOf(
             f("M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z", "#EF5350"),
             f("M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z", "#FFFFFF"),
@@ -130,6 +152,11 @@ object TabIcons {
         ),
         "play" to listOf(
             fs("M7 4.5v15l13-7.5z", "#66BB6A", "#66BB6A", 2.4f)
+        ),
+        // Same triangle as "play" in the bright green of the word On; used only
+        // by the Start on Boot button.
+        "playbright" to listOf(
+            fs("M7 4.5v15l13-7.5z", "#00FF00", "#00FF00", 2.4f)
         ),
         // Distinct from "play": a screen with a play button, used only by Stream.
         "stream" to listOf(
@@ -381,8 +408,8 @@ object TabIcons {
             f("M10 14h4v7h-4z", "#8D6E63")
         ),
         "poweron" to listOf(
-            s("M7 6.3a8 8 0 1 0 10 0", "#00C853", 2.8f),
-            s("M12 2.8v8.4", "#00C853", 2.8f)
+            s("M7 6.3a8 8 0 1 0 10 0", "#00FF00", 2.8f),
+            s("M12 2.8v8.4", "#00FF00", 2.8f)
         ),
         "share" to listOf(
             s("M8.6 10.7l6.8-4", "#90A4AE", 2f),
@@ -398,7 +425,7 @@ object TabIcons {
             s("M12 6.6v5.2", "#FFFFFF", 1.9f)
         ),
         "battery" to listOf(
-            f("M5 7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2z", "#66BB6A"),
+            f("M5 7a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v12a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2z", "#00FF00"),
             f("M9 2.5h4a1 1 0 0 1 1 1V5H8V3.5a1 1 0 0 1 1-1z", "#B0BEC5"),
             f("M12.4 8.5L8.8 13.6h2.6L10.6 18l3.6-5.2h-2.6z", "#FFFFFF")
         ),
@@ -427,11 +454,93 @@ object TabIcons {
             s("M6.5 9.5L12 15l5.5-5.5", "#66BB6A", 2.8f)
         ),
         "poweroff" to listOf(
-            s("M7 6.3a8 8 0 1 0 10 0", "#FF1744", 2.8f),
-            s("M12 2.8v8.4", "#FF1744", 2.8f)
+            s("M7 6.3a8 8 0 1 0 10 0", "#FF1717", 2.8f),
+            s("M12 2.8v8.4", "#FF1717", 2.8f)
+        ),
+        "poweramber" to listOf(
+            s("M7 6.3a8 8 0 1 0 10 0", "#FFB300", 2.8f),
+            s("M12 2.8v8.4", "#FFB300", 2.8f)
+        ),
+        "playred" to listOf(
+            fs("M7 4.5v15l13-7.5z", "#FF1717", "#FF1717", 2.4f)
         )
 
         )
+    }
+
+    // Two icons side by side (left then right) before the text, vertically
+    // aligned exactly like a single icon from apply(). Each icon keeps its own
+    // colours; nothing is recoloured. An unknown name does nothing.
+    fun applyPair(
+        view: TextView,
+        leftName: String,
+        rightName: String,
+        sizeDp: Int = 20,
+        gapDp: Int = 8,
+        innerGapDp: Int = 4
+    ) {
+        val leftLayers = ICONS[leftName] ?: return
+        val rightLayers = ICONS[rightName] ?: return
+        val density = view.resources.displayMetrics.density
+        val size = (sizeDp * density).toInt()
+        val gap = (gapDp * density).toInt()
+        val inner = (innerGapDp * density).toInt()
+
+        view.setCompoundDrawablesRelativeWithIntrinsicBounds(
+            PairIconDrawable(
+                ColorIconDrawable(leftLayers, size, gap, view, 3),
+                ColorIconDrawable(rightLayers, size, gap, view, 3),
+                size, gap, inner, view
+            ),
+            null,
+            null,
+            null
+        )
+        view.compoundDrawablePadding = gap
+    }
+
+    private class PairIconDrawable(
+        private val first: ColorIconDrawable,
+        private val second: ColorIconDrawable,
+        private val sizePx: Int,
+        private val gapPx: Int,
+        private val innerPx: Int,
+        private val owner: TextView
+    ) : Drawable() {
+        private val totalW = sizePx * 2 + innerPx
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+            val shown: CharSequence =
+                owner.transformationMethod?.getTransformation(owner.text, owner) ?: owner.text
+            val textWidth = owner.paint.measureText(shown, 0, shown.length)
+            val contentWidth = owner.width - owner.paddingLeft - owner.paddingRight
+            val shift = maxOf(0f, (contentWidth - totalW - gapPx - textWidth) / 2f)
+            canvas.save()
+            canvas.translate(shift, 0f)
+            first.setBounds(b.left, b.top, b.left + sizePx, b.top + sizePx)
+            first.draw(canvas)
+            second.setBounds(
+                b.left + sizePx + innerPx, b.top,
+                b.left + sizePx * 2 + innerPx, b.top + sizePx
+            )
+            second.draw(canvas)
+            canvas.restore()
+        }
+
+        override fun getIntrinsicWidth(): Int = totalW
+        override fun getIntrinsicHeight(): Int = sizePx
+        override fun setAlpha(alpha: Int) {
+            first.setAlpha(alpha)
+            second.setAlpha(alpha)
+        }
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            first.setColorFilter(colorFilter)
+            second.setColorFilter(colorFilter)
+        }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     // Puts the named icon to the left of the button's text. The icon is
@@ -463,6 +572,47 @@ object TabIcons {
                 it.width
             )
         }
+    }
+
+    // A picture (bitmap) icon in front of the text, positioned like apply().
+    fun applyPicture(view: TextView, picture: Drawable, sizeDp: Int = 24, gapDp: Int = 6) {
+        val density = view.resources.displayMetrics.density
+        val size = (sizeDp * density).toInt()
+        val gap = (gapDp * density).toInt()
+        view.setCompoundDrawablesRelativeWithIntrinsicBounds(
+            PictureIconDrawable(picture, size, gap, view), null, null, null
+        )
+        view.compoundDrawablePadding = gap
+    }
+
+    private class PictureIconDrawable(
+        private val picture: Drawable,
+        private val sizePx: Int,
+        private val gapPx: Int,
+        private val owner: TextView
+    ) : Drawable() {
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+            val shown: CharSequence =
+                owner.transformationMethod?.getTransformation(owner.text, owner) ?: owner.text
+            val textWidth = owner.paint.measureText(shown, 0, shown.length)
+            val contentWidth = owner.width - owner.paddingLeft - owner.paddingRight
+            val shift = maxOf(0f, (contentWidth - sizePx - gapPx - textWidth) / 2f)
+            canvas.save()
+            canvas.translate(b.left.toFloat() + shift, b.top.toFloat())
+            picture.setBounds(0, 0, b.width(), b.height())
+            picture.draw(canvas)
+            canvas.restore()
+        }
+
+        override fun getIntrinsicWidth(): Int = sizePx
+        override fun getIntrinsicHeight(): Int = sizePx
+        override fun setAlpha(alpha: Int) { picture.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { picture.colorFilter = colorFilter }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
     fun apply(

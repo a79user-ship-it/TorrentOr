@@ -121,6 +121,12 @@ object TorrentNative {
     // Merges trackers from a .torrent path or magnet into an already-added
     // torrent: "OK|added|skipped", "PRIVATE" or "ERROR|message".
     external fun mergeTorrentTrackers(hash: String, source: String): String
+    external fun addTorrentTracker(hash: String, url: String): String
+    external fun removeTorrentTracker(hash: String, url: String): String
+    external fun getTorrentTrackerUrls(index: Int): String
+    external fun getTorrentUserTrackerUrls(index: Int): String
+    external fun getTorrentCopyInfo(index: Int): String
+    external fun addTorrentPeer(hash: String, ip: String, port: Int): String
     // Writes the torrent's metadata out as a real .torrent file into
     // destFolder (created if needed) and returns the full saved path, or
     // "" if the hash wasn't found or the torrent has no metadata yet (a
@@ -208,4 +214,87 @@ object TorrentNative {
     // is empty; success/failure is reported as an Execution Log line once
     // libtorrent finishes the move.
     external fun moveTorrentStorage(hash: String, newPath: String): Boolean
+}
+
+// Downloads a .torrent file from an http(s) link (used by the app and the
+// Web UI). http links are tried as https first, because Android blocks
+// plain http. Throws with a short message the user can read.
+object TorrentLinkFetcher {
+
+    fun fetch(link: String): ByteArray {
+        val first = link.trim()
+        val attempts = if (first.startsWith("http://", ignoreCase = true)) {
+            listOf("https://" + first.substring(7), first)
+        } else {
+            listOf(first)
+        }
+
+        var last: Exception? = null
+
+        for (u in attempts) {
+            try {
+                return fetchOne(u)
+            } catch (e: Exception) {
+                last = e
+            }
+        }
+
+        throw last ?: Exception("Download failed")
+    }
+
+    private fun fetchOne(start: String): ByteArray {
+        var url = start
+
+        for (hop in 0..5) {
+            val c = java.net.URL(url).openConnection() as java.net.HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 15000
+            c.readTimeout = 30000
+            c.setRequestProperty("User-Agent", "TorrentOr")
+            c.setRequestProperty("Accept", "application/x-bittorrent,*/*")
+
+            try {
+                val code = c.responseCode
+
+                if (code in 300..399) {
+                    val loc = c.getHeaderField("Location") ?: throw Exception("Bad redirect")
+                    if (loc.startsWith("magnet:", ignoreCase = true)) {
+                        throw Exception("That link points to a magnet link - paste the magnet link instead")
+                    }
+                    url = java.net.URL(java.net.URL(url), loc).toString()
+                    continue
+                }
+
+                if (code != 200) {
+                    throw Exception("The server answered $code")
+                }
+
+                val max = 10 * 1024 * 1024
+                val out = java.io.ByteArrayOutputStream()
+
+                c.inputStream.use { ins ->
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = ins.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        if (out.size() > max) throw Exception("The file is too large for a .torrent")
+                    }
+                }
+
+                val bytes = out.toByteArray()
+
+                // A .torrent file is a bencoded dictionary, so it starts with 'd'.
+                if (bytes.isEmpty() || bytes[0] != 'd'.code.toByte()) {
+                    throw Exception("That link isn't a .torrent file")
+                }
+
+                return bytes
+            } finally {
+                c.disconnect()
+            }
+        }
+
+        throw Exception("Too many redirects")
+    }
 }

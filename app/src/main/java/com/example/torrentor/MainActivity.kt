@@ -95,6 +95,36 @@ class MainActivity : AppCompatActivity() {
     private var trackerDrawerClose: (() -> Unit)? = null
     private var trackerDrawerRebuild: (() -> Unit)? = null
     private var hamburgerView: TextView? = null
+    private var trackerRingView: TextView? = null
+
+    // Press feedback for the Tracker Hosts button (three lines, TH ring and
+    // label all open the same panel): everything lights up while pressed.
+    private fun highlightTrackerButton(on: Boolean) {
+        val amber = Color.parseColor("#FFB300")
+        // While pressed, everything that changes turns white.
+        hamburgerView?.setTextColor(
+            if (on) Color.WHITE
+            else if (trackerFilter != null) Color.parseColor("#4FD1C5") else Color.WHITE
+        )
+        trackerRingView?.let { ring ->
+            val c = if (on) Color.WHITE else amber
+            ring.setTextColor(c)
+            (ring.background as? android.graphics.drawable.GradientDrawable)?.let {
+                it.setStroke((2 * resources.displayMetrics.density).toInt(), c)
+                it.setColor(if (on) Color.parseColor("#66FFFFFF") else Color.TRANSPARENT)
+            }
+        }
+    }
+
+    private val trackerTouch = android.view.View.OnTouchListener { _, ev ->
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> highlightTrackerButton(true)
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL ->
+                hamburgerView?.postDelayed({ highlightTrackerButton(false) }, 350L)
+        }
+        false
+    }
     private var searchQuery = ""
 
     // Bug fix: the phone's own Back button (hardware key or gesture) used
@@ -149,6 +179,7 @@ class MainActivity : AppCompatActivity() {
     // live here so the 3-second refresh can never wipe them.
     private var filesBuiltForIndex = -1
     private var filesPendingSelection: MutableSet<Int>? = null
+    private var currentDetailsActionsLayout: LinearLayout? = null
     private val filesProgressViews = mutableMapOf<Int, Pair<TextView, ProgressBar>>()
     private val filesPercentLabels = mutableMapOf<Int, TextView>()
 
@@ -406,6 +437,8 @@ class MainActivity : AppCompatActivity() {
     private fun iconNameForButtonText(text: String): String? {
         return when {
             text == "Refresh" -> "refresh"
+            text == "Select All" -> "selectall"
+            text == "Select None" -> "selectnone"
             text.startsWith("Apply") -> "check"
             text == "Save" || text == "Create Backup" -> "save"
             text == "Restore from Backup" -> "recheck"
@@ -617,7 +650,7 @@ class MainActivity : AppCompatActivity() {
     // Sticky action bar shown at the top of the main screen while
     // torrents are being selected (long-press a torrent to start).
     private var selectionBar: LinearLayout? = null
-    private var mainTitleBar: LinearLayout? = null
+    private var mainTitleBar: android.view.View? = null
     private var selectionCountView: TextView? = null
 
     private fun updateSelectionBar() {
@@ -940,16 +973,21 @@ class MainActivity : AppCompatActivity() {
             val raw = clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty()
 
             val magnet = Regex("magnet:\\?[^\\s]+", RegexOption.IGNORE_CASE).find(raw)?.value
+            val torrentLink = Regex(
+                "https?://[^\\s]+\\.torrent(\\?[^\\s]*)?",
+                RegexOption.IGNORE_CASE
+            ).find(raw)?.value
             val value = when {
                 magnet != null -> magnet
                 Regex("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}").matches(raw) -> raw
+                torrentLink != null -> torrentLink
                 else -> null
             }
 
             if (value == null) {
                 Toast.makeText(
                     this,
-                    "No magnet link or hash found on the clipboard",
+                    "No magnet link, hash or .torrent link found on the clipboard",
                     Toast.LENGTH_SHORT
                 ).show()
                 return
@@ -973,7 +1011,11 @@ class MainActivity : AppCompatActivity() {
 
             Toast.makeText(
                 this,
-                if (magnet != null) "Magnet link pasted" else "Hash pasted",
+                when {
+                    magnet != null -> "Magnet link pasted"
+                    torrentLink != null -> "Torrent link pasted"
+                    else -> "Hash pasted"
+                },
                 Toast.LENGTH_SHORT
             ).show()
         } catch (_: Throwable) {
@@ -1002,9 +1044,14 @@ class MainActivity : AppCompatActivity() {
             if (raw.isEmpty() || raw.length > 20000) return
 
             val magnet = Regex("magnet:\\?[^\\s]+", RegexOption.IGNORE_CASE).find(raw)?.value
+            val torrentLink = Regex(
+                "https?://[^\\s]+\\.torrent(\\?[^\\s]*)?",
+                RegexOption.IGNORE_CASE
+            ).find(raw)?.value
             val value = when {
                 magnet != null -> magnet
                 Regex("[0-9a-fA-F]{40}|[0-9a-fA-F]{64}").matches(raw) -> raw
+                torrentLink != null -> torrentLink
                 else -> return
             }
 
@@ -1030,7 +1077,11 @@ class MainActivity : AppCompatActivity() {
             // The box already has text: never overwrite it, but still say a
             // new magnet link / hash was copied and how to use it.
             if (input.text.isNotEmpty()) {
-                val what = if (magnet != null) "Magnet link" else "Hash"
+                val what = when {
+                    magnet != null -> "Magnet link"
+                    torrentLink != null -> "Torrent link"
+                    else -> "Hash"
+                }
                 Toast.makeText(
                     this,
                     if (input.text.toString().trim() == value) "$what already in the box"
@@ -1045,7 +1096,11 @@ class MainActivity : AppCompatActivity() {
 
             Toast.makeText(
                 this,
-                if (magnet != null) "Magnet link pasted from clipboard" else "Hash pasted from clipboard",
+                when {
+                    magnet != null -> "Magnet link pasted from clipboard"
+                    torrentLink != null -> "Torrent link pasted from clipboard"
+                    else -> "Hash pasted from clipboard"
+                },
                 Toast.LENGTH_SHORT
             ).show()
         } catch (_: Throwable) {
@@ -1560,7 +1615,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val magnetInput = EditText(this).apply {
-            hint = "Paste magnet link or hash"
+            hint = "Paste magnet link, hash or .torrent link"
             setHintTextColor(Color.LTGRAY)
             setTextColor(Color.WHITE)
             // Room on the right for the clear "x".
@@ -1631,6 +1686,15 @@ class MainActivity : AppCompatActivity() {
 
                 if (magnet.isEmpty()) {
                     Toast.makeText(this@MainActivity, "Enter magnet or hash", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+
+                // A web link to a .torrent file: download it, then continue
+                // exactly like "Select Torrent File".
+                if (magnet.startsWith("http://", ignoreCase = true) ||
+                    magnet.startsWith("https://", ignoreCase = true)
+                ) {
+                    addTorrentFromLink(magnet, magnetInput)
                     return@setOnClickListener
                 }
 
@@ -1771,6 +1835,49 @@ class MainActivity : AppCompatActivity() {
             text = "Battery Settings"
             setOnClickListener {
                 openBatterySettings()
+            }
+        }
+
+        val startOnBootButton = Button(this).apply {
+            val bootPrefs = getSharedPreferences("prefs", MODE_PRIVATE)
+            // Only the word On / Off and the power icon change colour: bright
+            // green when On, pure red when Off, on every theme.
+            // "Start on Boot:" keeps the theme's text colour.
+            fun refreshLook() {
+                val on = bootPrefs.getBoolean("start_on_boot", false)
+                // A thin dark shadow and bold letters keep the red readable on
+                // bright buttons such as Rose.
+                val col = if (on) Color.rgb(0, 255, 0) else Color.rgb(255, 23, 23)
+                setShadowLayer(5f, 0f, 0f, Color.parseColor("#CC000000"))
+                val prefix = "Start on Boot: "
+                val word = if (on) "On" else "Off"
+                // Power icon (green when On, red when Off) with the green play icon
+                // right next to it. Both sit in the icon slot before the text, so
+                // they line up with the text exactly like the other buttons' icons.
+                val sp = android.text.SpannableString(prefix + word)
+                sp.setSpan(
+                    android.text.style.ForegroundColorSpan(col),
+                    prefix.length, sp.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                sp.setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    prefix.length, sp.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                text = sp
+                TabIcons.applyPair(this, if (on) "poweron" else "poweroff", "playbright", 20, 5, 7)
+            }
+            refreshLook()
+            setOnClickListener {
+                val now = !bootPrefs.getBoolean("start_on_boot", false)
+                bootPrefs.edit().putBoolean("start_on_boot", now).apply()
+                refreshLook()
+                android.widget.Toast.makeText(
+                    this@MainActivity,
+                    if (now) "TorrentOr will start when the phone starts" else "TorrentOr will not start with the phone",
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
             }
         }
 
@@ -1988,6 +2095,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(executionLogButton)
         root.addView(notificationSettingsButton)
         root.addView(batterySettingsButton)
+        root.addView(startOnBootButton)
         root.addView(backupRestoreButton)
         root.addView(onlineSearchButton)
         root.addView(webUiButton)
@@ -2204,6 +2312,7 @@ class MainActivity : AppCompatActivity() {
                 gravity = android.view.Gravity.CENTER
                 setPadding(8, 8, 36, 8)
                 setOnClickListener { trackerDrawerOpenNow() }
+                setOnTouchListener(trackerTouch)
                 hamburgerView = this
             })
 
@@ -2227,13 +2336,113 @@ class MainActivity : AppCompatActivity() {
             }
             addView(menuDots)
         }
-        mainTitleBar = titleBar
+        // Amber refresh icon in the top-right corner, drawn over the bar so it
+        // does not move the speed block or the three dots.
+        val refreshIcon = TextView(this).apply {
+            text = "\u21BB"
+            textSize = 36f
+            setTextColor(Color.parseColor("#FFB300"))
+            gravity = android.view.Gravity.CENTER
+            includeFontPadding = false
+            setPadding(28, 0, 28, 0)
+            elevation = 16f
+            // Colour feedback: turns white while pressed and during the spin,
+            // then goes back to amber.
+            setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> (v as TextView).setTextColor(Color.WHITE)
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> v.postDelayed({
+                        (v as TextView).setTextColor(Color.parseColor("#FFB300"))
+                    }, 600L)
+                }
+                false
+            }
+            setOnClickListener {
+                animate().rotationBy(360f).setDuration(600L).start()
+                trackerInfoStamp = 0L
+                reuseStatusOnce = false
+                updateTorrentList()
+            }
+        }
+        val titleHolder = android.widget.FrameLayout(this).apply {
+            addView(
+                titleBar,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            val dpx = resources.displayMetrics.density
+            addView(
+                refreshIcon,
+                android.widget.FrameLayout.LayoutParams(
+                    (60 * dpx).toInt(),
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP or android.view.Gravity.END
+                ).apply {
+                    topMargin = (3 * dpx).toInt()
+                    // Centre of the icon sits right above the letter s of B/s,
+                    // about 38.5% of the screen width from the right edge.
+                    marginEnd = (resources.displayMetrics.widthPixels * 0.385f - 30 * dpx).toInt().coerceAtLeast(0)
+                }
+            )
+            // Small tracker symbol with "Tracker Host" under the three lines.
+            // It is drawn over the bar, so the bar keeps its normal height and
+            // nothing else moves.
+            val trackerLabel = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = android.view.Gravity.CENTER_HORIZONTAL
+                addView(
+                    TextView(this@MainActivity).apply {
+                        text = "TH"
+                        textSize = 7f
+                        typeface = android.graphics.Typeface.DEFAULT_BOLD
+                        includeFontPadding = false
+                        setTextColor(Color.parseColor("#FFB300"))
+                        gravity = android.view.Gravity.CENTER
+                        background = android.graphics.drawable.GradientDrawable().apply {
+                            shape = android.graphics.drawable.GradientDrawable.OVAL
+                            setColor(Color.TRANSPARENT)
+                            setStroke((2 * dpx).toInt(), Color.parseColor("#FFB300"))
+                        }
+                        trackerRingView = this
+                    },
+                    LinearLayout.LayoutParams((18 * dpx).toInt(), (18 * dpx).toInt())
+                )
+                addView(TextView(this@MainActivity).apply {
+                    text = "Tracker\nHosts"
+                    textSize = 8f
+                    includeFontPadding = false
+                    maxLines = 2
+                    setTextColor(Color.WHITE)
+                    gravity = android.view.Gravity.CENTER
+                })
+                setOnClickListener { trackerDrawerOpenNow() }
+                setOnTouchListener(trackerTouch)
+                // The title bar has elevation 12, which draws over anything
+                // with less; this keeps the label visible.
+                elevation = 16f
+            }
+            addView(
+                trackerLabel,
+                android.widget.FrameLayout.LayoutParams(
+                    (47 * dpx).toInt(),
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.TOP or android.view.Gravity.START
+                ).apply {
+                    topMargin = (74 * dpx).toInt()
+                    marginStart = (4 * dpx).toInt()
+                }
+            )
+        }
+        mainTitleBar = titleHolder
 
         val container = LinearLayout(this).apply {
             tag = "has_bar"
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(bgColor())
-            addView(titleBar)
+            addView(titleHolder)
             addView(bar)
             addView(
                 outerScroll,
@@ -3028,6 +3237,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectAllButton = Button(this).apply {
             text = "Select All"
+            TabIcons.apply(this, "selectall", 18, 6)
             setOnClickListener {
                 for (box in allProviderCheckboxes) box.isChecked = true
             }
@@ -3035,6 +3245,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectNoneButton = Button(this).apply {
             text = "Select None"
+            TabIcons.apply(this, "selectnone", 18, 6)
             setOnClickListener {
                 for (box in allProviderCheckboxes) box.isChecked = false
             }
@@ -7214,6 +7425,7 @@ class MainActivity : AppCompatActivity() {
 
         val changeSaveFolderButton = Button(this).apply {
             text = "Change Save Folder"
+            saveFolderPicture(this)
             setOnClickListener {
                 showFolderPickerDialog(currentSaveFolder) { newPath ->
                     val hash = getSafeTorrentHashForAction(torrentIndex)
@@ -7465,6 +7677,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectAllButton = Button(this).apply {
             text = "Select All"
+            TabIcons.apply(this, "selectall", 18, 6)
             setOnClickListener {
                 selected.clear()
                 selected.addAll(allIndexes)
@@ -7477,6 +7690,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectNoneButton = Button(this).apply {
             text = "Select None"
+            TabIcons.apply(this, "selectnone", 18, 6)
             setOnClickListener {
                 selected.clear()
 
@@ -7505,6 +7719,7 @@ class MainActivity : AppCompatActivity() {
 
         val changeSaveFolderButton = Button(this).apply {
             text = "Change Save Folder"
+            saveFolderPicture(this)
             setOnClickListener {
                 showFolderPickerDialog(currentSaveFolder) { newPath ->
                     val hash = getSafeTorrentHashForAction(torrentIndex)
@@ -7780,6 +7995,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectAllButton = Button(this).apply {
             text = "Select All"
+            TabIcons.apply(this, "selectall", 18, 6)
             setOnClickListener {
                 selected.clear()
                 selected.addAll(allIndexes)
@@ -7792,6 +8008,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectNoneButton = Button(this).apply {
             text = "Select None"
+            TabIcons.apply(this, "selectnone", 18, 6)
             setOnClickListener {
                 selected.clear()
 
@@ -7818,6 +8035,7 @@ class MainActivity : AppCompatActivity() {
 
         val changeSaveFolderButton = Button(this).apply {
             text = "Change Save Folder"
+            saveFolderPicture(this)
             setOnClickListener {
                 showFolderPickerDialog(selectedSaveFolder) { newPath ->
                     selectedSaveFolder = newPath
@@ -8222,6 +8440,12 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
+        // Sits above the text/cards; holds the Peers tab buttons.
+        val actionsLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        currentDetailsActionsLayout = actionsLayout
+
         currentDetailsFileListLayout = fileListLayout
 
         filesBuiltForIndex = -1
@@ -8231,6 +8455,7 @@ class MainActivity : AppCompatActivity() {
         filesPrevProgressSnapshot.clear()
 
         fun clearContent() {
+            actionsLayout.removeAllViews()
             fileListLayout.removeAllViews()
             contentText.text = ""
             pieceBox.visibility = android.view.View.GONE
@@ -8261,6 +8486,7 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 currentDetailsTab = "Peers"
                 clearContent()
+                addPeerActionButtons(torrentIndex, actionsLayout)
                 contentText.text = TorrentNative.getTorrentPeers(torrentIndex)
             }
         }
@@ -8449,6 +8675,52 @@ class MainActivity : AppCompatActivity() {
                 val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
                 clipboard.setPrimaryClip(ClipData.newPlainText("Hash v2", hashV2ForButton))
                 Toast.makeText(this@MainActivity, "Hash v2 copied", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        fun copyText(label: String, text: String, doneMessage: String, emptyMessage: String) {
+            if (text.isBlank() || text == "Invalid torrent" || text == "Metadata not ready") {
+                Toast.makeText(this, emptyMessage, Toast.LENGTH_SHORT).show()
+                return
+            }
+            val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+            Toast.makeText(this, doneMessage, Toast.LENGTH_SHORT).show()
+        }
+
+        val copyName = Button(this).apply {
+            text = "Copy Name"
+            setOnClickListener {
+                val info = try {
+                    TorrentNative.getTorrentCopyInfo(torrentIndex).split("\n")
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                copyText("Name", info.getOrElse(0) { "" }, "Name copied", "Name not available yet")
+            }
+        }
+
+        val copyComment = Button(this).apply {
+            text = "Copy Comment"
+            setOnClickListener {
+                val comment = try {
+                    TorrentNative.getTorrentComment(torrentIndex)
+                } catch (_: Throwable) {
+                    ""
+                }
+                copyText("Comment", comment, "Comment copied", "This torrent has no comment")
+            }
+        }
+
+        val copyContentPath = Button(this).apply {
+            text = "Copy Content Path"
+            setOnClickListener {
+                val info = try {
+                    TorrentNative.getTorrentCopyInfo(torrentIndex).split("\n")
+                } catch (_: Throwable) {
+                    emptyList()
+                }
+                copyText("Content path", info.getOrElse(1) { "" }, "Content path copied", "Path not available yet")
             }
         }
 
@@ -8825,6 +9097,7 @@ class MainActivity : AppCompatActivity() {
         // through moveTorrentStorage() (never a plain prefs-only change).
         val changeSaveFolderButton = Button(this).apply {
             text = "Change Save Folder"
+            saveFolderPicture(this)
             setOnClickListener {
                 val hash = getSafeTorrentHashForAction(torrentIndex)
 
@@ -8891,12 +9164,16 @@ class MainActivity : AppCompatActivity() {
         root.addView(horizontalScrollFor(tabRowOne))
         root.addView(horizontalScrollFor(tabRowTwo))
         root.addView(pieceBox)
+        root.addView(actionsLayout)
         root.addView(contentText)
         root.addView(fileListLayout)
         TabIcons.apply(copyMagnet, "magnet", 18, 6)
         TabIcons.apply(copyHash, "hash", 18, 6)
         TabIcons.apply(shareMagnet, "share", 18, 6)
         TabIcons.apply(copyHashV2, "hash", 18, 6)
+        TabIcons.apply(copyName, "copy", 18, 6)
+        TabIcons.apply(copyComment, "comment", 18, 6)
+        TabIcons.apply(copyContentPath, "folder", 18, 6)
         TabIcons.apply(streamButton, "stream", 18, 6)
         TabIcons.apply(pauseButton, "pause", 18, 6)
         TabIcons.apply(resumeButton, "play", 18, 6)
@@ -8916,7 +9193,7 @@ class MainActivity : AppCompatActivity() {
 
         deepBlueButtons(
             true,
-            copyMagnet, copyHash, copyHashV2, shareMagnet, streamButton, pauseButton, resumeButton, deleteButton,
+            copyMagnet, copyHash, copyHashV2, copyName, copyComment, copyContentPath, shareMagnet, streamButton, pauseButton, resumeButton, deleteButton,
             sequentialButton, firstLastButton, dhtButton, pexButton, lsdButton, applySpeedLimitButton,
             forceReannounce, forceRecheck, openFolderButton,
             saveTorrentFileButton, changeSaveFolderButton
@@ -8928,6 +9205,9 @@ class MainActivity : AppCompatActivity() {
         if (hashV2ForButton != "N/A") {
             root.addView(copyHashV2)
         }
+        root.addView(copyName)
+        root.addView(copyComment)
+        root.addView(copyContentPath)
         root.addView(shareMagnet)
         root.addView(streamButton)
         root.addView(pauseButton)
@@ -9815,6 +10095,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectAllButton = Button(this).apply {
             text = "Select All"
+            TabIcons.apply(this, "selectall", 18, 6)
             setOnClickListener {
                 selected.clear()
                 selected.addAll(allIndexes)
@@ -9827,6 +10108,7 @@ class MainActivity : AppCompatActivity() {
 
         val selectNoneButton = Button(this).apply {
             text = "Select None"
+            TabIcons.apply(this, "selectnone", 18, 6)
             setOnClickListener {
                 selected.clear()
 
@@ -10732,9 +11014,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Exact total speeds in bytes per second, kept only for the title bar so
+    // speeds below 1 KB/s show as e.g. "500 B/s" instead of "0 B/s".
+    private var titleDownBytes = 0L
+    private var titleUpBytes = 0L
+
+    private fun formatBarBytes(bytes: Long): String {
+        val b = bytes.coerceAtLeast(0L)
+        return when {
+            b <= 0L -> "0 B/s"
+            b < 1024L -> "$b B/s"
+            else -> formatBarSpeed((b / 1024L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
+        }
+    }
+
     private fun updateMainSpeedText(downloadKb: Int, uploadKb: Int) {
         val view = mainSpeedText ?: return
-        view.text = "[D: " + formatBarSpeed(downloadKb) + ", U: " + formatBarSpeed(uploadKb) + "]"
+        view.text = "[D: " + formatBarBytes(titleDownBytes) + ", U: " + formatBarBytes(titleUpBytes) + "]"
 
         // Refresh the free space about once a second.
         val now = System.currentTimeMillis()
@@ -10866,9 +11162,23 @@ class MainActivity : AppCompatActivity() {
         return kb.toInt()
     }
 
+    private fun speedUnitToBytes(value: Double, unit: String): Long {
+        val mult = when (unit) {
+            "B" -> 1.0
+            "KB" -> 1024.0
+            "MB" -> 1024.0 * 1024.0
+            "GB" -> 1024.0 * 1024.0 * 1024.0
+            "TB" -> 1024.0 * 1024.0 * 1024.0 * 1024.0
+            else -> 0.0
+        }
+        return (value * mult).toLong()
+    }
+
     private fun extractTotalSpeedsFromStatus(status: String): Pair<Int, Int> {
         var totalDown = 0
         var totalUp = 0
+        var downBytes = 0L
+        var upBytes = 0L
 
         val downRegex = Regex("""↓\s*([\d.]+)\s*(B|KB|MB|GB|TB)/s""")
         val upRegex = Regex("""↑\s*([\d.]+)\s*(B|KB|MB|GB|TB)/s""")
@@ -10879,6 +11189,7 @@ class MainActivity : AppCompatActivity() {
                 val unit = match.groupValues.getOrNull(2)
                 if (value != null && unit != null) {
                     totalDown += speedUnitToKb(value, unit)
+                    downBytes += speedUnitToBytes(value, unit)
                 }
             }
 
@@ -10887,10 +11198,13 @@ class MainActivity : AppCompatActivity() {
                 val unit = match.groupValues.getOrNull(2)
                 if (value != null && unit != null) {
                     totalUp += speedUnitToKb(value, unit)
+                    upBytes += speedUnitToBytes(value, unit)
                 }
             }
         }
 
+        titleDownBytes = downBytes
+        titleUpBytes = upBytes
         return Pair(totalDown, totalUp)
     }
 
@@ -10935,6 +11249,8 @@ class MainActivity : AppCompatActivity() {
 
         if (!reuse) {
             if (status == "No torrents" || status == "Engine not ready") {
+                titleDownBytes = 0L
+                titleUpBytes = 0L
                 addSpeedSample(0, 0)
             } else {
                 val speeds = extractTotalSpeedsFromStatus(status)
@@ -11199,6 +11515,18 @@ class MainActivity : AppCompatActivity() {
                 ?.removePrefix("Status: ")?.trim() ?: ""
             if (status == "Error / Failed") error = true
             if (status == "Failing") warning = true
+            // A real tracker (has a Tier line) that answered but sent its own
+            // message, such as "Require passkey or authkey", is a warning too.
+            if (status.startsWith("Working") &&
+                block.lineSequence().any { it.startsWith("Tier: ") }
+            ) {
+                val msg = block.lineSequence()
+                    .firstOrNull { it.startsWith("Message: ") }
+                    ?.removePrefix("Message: ")?.trim() ?: ""
+                if (msg !in setOf("", "Announce OK", "No tracker message yet", "No message from the tracker")) {
+                    warning = true
+                }
+            }
         }
         return TrackerInfo(hosts, error, warning)
     }
@@ -11362,7 +11690,7 @@ class MainActivity : AppCompatActivity() {
             list.removeAllViews()
 
             list.addView(TextView(this).apply {
-                text = "TRACKER HOST"
+                text = "TRACKER HOSTS"
                 textSize = 13f
                 setTextColor(Color.parseColor("#4FD1C5"))
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
@@ -11800,6 +12128,37 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun addTorrentFromLink(link: String, input: EditText) {
+        Toast.makeText(this, "Downloading .torrent file...", Toast.LENGTH_SHORT).show()
+
+        Thread {
+            try {
+                val bytes = TorrentLinkFetcher.fetch(link)
+                val tmp = File(cacheDir, "link_${java.lang.System.currentTimeMillis()}.torrent")
+                tmp.writeBytes(bytes)
+
+                runOnUiThread {
+                    try {
+                        val path = copyTorrentToFiles(Uri.fromFile(tmp).toString())
+                        tmp.delete()
+                        input.setText("")
+                        showTorrentFileSelection(path)
+                    } catch (e: Throwable) {
+                        Toast.makeText(this, "Could not read torrent file", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this,
+                        "Could not download: ${e.message ?: "unknown error"}",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
+            }
+        }.start()
+    }
+
     private fun copyTorrentToFiles(uriString: String): String {
         val uri = uriString.toUri()
 
@@ -11835,8 +12194,315 @@ class MainActivity : AppCompatActivity() {
             status.startsWith("Updating") -> 1
             status.startsWith("Failing") -> 5
             status.startsWith("Off") -> 6
-            status.startsWith("Working") -> if (hasLastError && !verified) 4 else 0
+            status.startsWith("Working") ->
+                if ((hasLastError && !verified) || hasTrackerWarning(lines)) 4 else 0
             else -> 3
+        }
+    }
+
+    // A real tracker (it has a Tier line; DHT/PeX/LSD do not) that answered
+    // but sent its own message, such as "Require passkey or authkey". That is
+    // a warning, not a healthy tracker, so it is shown amber instead of green.
+    private fun hasTrackerWarning(lines: List<String>): Boolean {
+        if (lines.none { it.startsWith("Tier: ") }) return false
+        val message = lines.firstOrNull { it.startsWith("Message: ") }
+            ?.removePrefix("Message: ")?.trim() ?: return false
+        val quiet = setOf("", "Announce OK", "No tracker message yet", "No message from the tracker")
+        return message !in quiet
+    }
+
+    // ---- Themed pop-up box (grey fill, outline follows the theme) ----
+
+    private fun showThemedBox(
+        title: String,
+        body: android.view.View,
+        positiveText: String?,
+        onPositive: (() -> Boolean)?
+    ): AlertDialog {
+        val density = resources.displayMetrics.density
+        val pad = (18 * density).toInt()
+
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, pad)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#3E4147"))
+                cornerRadius = 0f
+                setStroke((2 * density).toInt().coerceAtLeast(2), outlineColor())
+            }
+        }
+
+        box.addView(TextView(this).apply {
+            text = title
+            textSize = 20f
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(0, 0, 0, (10 * density).toInt())
+        })
+        box.addView(body)
+
+        val dialog = AlertDialog.Builder(this).setView(box).create()
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.END
+            setPadding(0, (14 * density).toInt(), 0, 0)
+        }
+
+        val cancel = Button(this).apply {
+            text = if (positiveText == null) "Close" else "Cancel"
+            setOnClickListener { dialog.dismiss() }
+        }
+        deepBlueButtons(true, cancel)
+        buttons.addView(cancel)
+
+        if (positiveText != null && onPositive != null) {
+            val ok = Button(this).apply {
+                text = positiveText
+                setOnClickListener {
+                    if (onPositive()) dialog.dismiss()
+                }
+            }
+            deepBlueButtons(true, ok)
+            buttons.addView(
+                ok,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginStart = (10 * density).toInt() }
+            )
+        }
+
+        box.addView(buttons)
+
+        dialog.window?.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        )
+        dialog.show()
+        return dialog
+    }
+
+    // Redraws the Trackers tab now, and again shortly after, because the
+    // engine applies a tracker change a moment after the call returns.
+    private fun refreshTrackersSoon(torrentIndex: Int, contentText: TextView, cards: LinearLayout) {
+        renderTrackersTab(torrentIndex, contentText, cards)
+        for (delay in longArrayOf(400L, 1200L)) {
+            cards.postDelayed({
+                if (currentDetailsTab == "Trackers" && currentDetailsTorrentIndex == torrentIndex) {
+                    renderTrackersTab(torrentIndex, contentText, cards)
+                }
+            }, delay)
+        }
+    }
+
+    private fun themedInput(hint: String): EditText {
+        return EditText(this).apply {
+            this.hint = hint
+            setHintTextColor(Color.parseColor("#9AA0A8"))
+            setTextColor(Color.WHITE)
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+    }
+
+    private fun torrentHashFor(torrentIndex: Int): String {
+        val h = try {
+            TorrentNative.getTorrentHash(torrentIndex)
+        } catch (_: Throwable) {
+            ""
+        }
+        return if (h.isBlank() || h == "Hash not ready" || h == "Invalid torrent") "" else h
+    }
+
+    private fun addTrackerActionButtons(
+        torrentIndex: Int,
+        contentText: TextView,
+        cards: LinearLayout
+    ) {
+        val addButton = Button(this).apply {
+            text = "Add Tracker"
+            setOnClickListener { showAddTrackerBox(torrentIndex, contentText, cards) }
+        }
+        deepBlueButtons(true, addButton)
+        TabIcons.apply(addButton, "addtracker", 18, 6)
+
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(addButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        row.addView(android.view.View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        cards.addView(row)
+    }
+
+    private fun showAddTrackerBox(torrentIndex: Int, contentText: TextView, cards: LinearLayout) {
+        val hash = torrentHashFor(torrentIndex)
+        if (hash.isBlank()) {
+            Toast.makeText(this, "Torrent not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val density = resources.displayMetrics.density
+
+        // Tall multi-line box: paste one tracker or a whole list.
+        val input = EditText(this).apply {
+            hint = "udp://tracker.example.org:1337/announce"
+            setHintTextColor(Color.parseColor("#9AA0A8"))
+            setTextColor(Color.WHITE)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                    android.text.InputType.TYPE_TEXT_VARIATION_URI
+            minLines = 6
+            maxLines = 10
+            gravity = android.view.Gravity.TOP or android.view.Gravity.START
+            isVerticalScrollBarEnabled = true
+        }
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(input)
+        col.addView(TextView(this).apply {
+            text = "Paste one tracker or a whole list. Blank lines are ignored."
+            textSize = 13f
+            setTextColor(Color.parseColor("#C5CAD1"))
+            setPadding(0, (6 * density).toInt(), 0, 0)
+        })
+
+        showThemedBox("Add Trackers", col, "Add") {
+            val urls = input.text.toString()
+                .split(Regex("[\\s,]+"))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
+            if (urls.isEmpty()) {
+                Toast.makeText(this, "Paste at least one tracker address", Toast.LENGTH_SHORT).show()
+                false
+            } else {
+                var added = 0
+                var existed = 0
+                var invalid = 0
+
+                for (url in urls) {
+                    val result = try {
+                        TorrentNative.addTorrentTracker(hash, url)
+                    } catch (_: Throwable) {
+                        "ERROR|Could not add the tracker"
+                    }
+                    when {
+                        result == "OK" -> added++
+                        result == "EXISTS" -> existed++
+                        else -> invalid++
+                    }
+                }
+
+                val parts = mutableListOf<String>()
+                parts.add("Added $added")
+                if (existed > 0) parts.add("$existed already there")
+                if (invalid > 0) parts.add("$invalid invalid")
+                Toast.makeText(this, parts.joinToString(", "), Toast.LENGTH_LONG).show()
+
+                if (added > 0) refreshTrackersSoon(torrentIndex, contentText, cards)
+
+                // Keep the box open only if nothing at all was accepted, so a
+                // typo can be fixed without pasting again.
+                added > 0 || existed > 0
+            }
+        }
+    }
+
+    private fun showRemoveTrackerConfirm(
+        torrentIndex: Int,
+        url: String,
+        contentText: TextView,
+        cards: LinearLayout
+    ) {
+        val hash = torrentHashFor(torrentIndex)
+        if (hash.isBlank()) {
+            Toast.makeText(this, "Torrent not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val body = TextView(this).apply {
+            text = url
+            textSize = 14f
+            setTextColor(Color.WHITE)
+        }
+
+        showThemedBox("Remove this tracker?", body, "Remove") {
+            val result = try {
+                TorrentNative.removeTorrentTracker(hash, url)
+            } catch (_: Throwable) {
+                "ERROR|Could not remove the tracker"
+            }
+            if (result == "OK") {
+                Toast.makeText(this, "Tracker removed", Toast.LENGTH_SHORT).show()
+                refreshTrackersSoon(torrentIndex, contentText, cards)
+                true
+            } else {
+                Toast.makeText(this, result.removePrefix("ERROR|"), Toast.LENGTH_LONG).show()
+                false
+            }
+        }
+    }
+
+    private fun addPeerActionButtons(torrentIndex: Int, holder: LinearLayout) {
+        val addPeer = Button(this).apply {
+            text = "Add Peer"
+            setOnClickListener { showAddPeerBox(torrentIndex) }
+        }
+        deepBlueButtons(true, addPeer)
+        TabIcons.apply(addPeer, "addpeer", 23, 6)
+        holder.addView(addPeer)
+    }
+
+    private fun showAddPeerBox(torrentIndex: Int) {
+        val hash = torrentHashFor(torrentIndex)
+        if (hash.isBlank()) {
+            Toast.makeText(this, "Torrent not ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val density = resources.displayMetrics.density
+        val input = themedInput("203.0.113.7:51413")
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(input)
+        col.addView(TextView(this).apply {
+            text = "IP:port  (IPv6 as [address]:port)"
+            textSize = 13f
+            setTextColor(Color.parseColor("#C5CAD1"))
+            setPadding(0, (6 * density).toInt(), 0, 0)
+        })
+
+        showThemedBox("Add Peer", col, "Add") {
+            val text = input.text.toString().trim()
+            var ip = ""
+            var port = -1
+
+            if (text.startsWith("[")) {
+                val close = text.indexOf("]")
+                if (close > 1 && text.length > close + 2 && text[close + 1] == ':') {
+                    ip = text.substring(1, close)
+                    port = text.substring(close + 2).toIntOrNull() ?: -1
+                }
+            } else if (text.count { it == ':' } == 1) {
+                ip = text.substringBefore(":")
+                port = text.substringAfter(":").toIntOrNull() ?: -1
+            }
+
+            if (ip.isBlank() || port !in 1..65535) {
+                Toast.makeText(this, "Type it as IP:port, for example 203.0.113.7:51413", Toast.LENGTH_LONG).show()
+                false
+            } else {
+                val result = try {
+                    TorrentNative.addTorrentPeer(hash, ip, port)
+                } catch (_: Throwable) {
+                    "ERROR|Could not add the peer"
+                }
+                if (result == "OK") {
+                    Toast.makeText(this, "Connecting to $ip:$port", Toast.LENGTH_LONG).show()
+                    true
+                } else {
+                    Toast.makeText(this, result.removePrefix("ERROR|"), Toast.LENGTH_LONG).show()
+                    false
+                }
+            }
         }
     }
 
@@ -11845,7 +12511,8 @@ class MainActivity : AppCompatActivity() {
             0 -> "#00E676"
             1 -> "#4DA3FF"
             2 -> "#FF8A80"
-            4, 5 -> "#FFA726"
+            4 -> "#FFB300"
+            5 -> "#FFA726"
             6 -> "#FF1744"
             else -> "#8A93A3"
         }
@@ -11871,6 +12538,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         cards?.removeAllViews()
+
+        if (cards != null) {
+            addTrackerActionButtons(torrentIndex, contentText, cards)
+        }
 
         if (!raw.startsWith("Tracker Status\n\n")) {
             contentText.text = raw
@@ -11916,6 +12587,15 @@ class MainActivity : AppCompatActivity() {
         val density = resources.displayMetrics.density
         val cardBg = androidx.core.graphics.ColorUtils.blendARGB(bgColor(), Color.BLACK, 0.45f)
 
+        // Only trackers the user added can be removed; the ones that came
+        // with the torrent get no bin.
+        val userAdded: Set<String> = try {
+            TorrentNative.getTorrentUserTrackerUrls(torrentIndex)
+                .split("\n").map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+        } catch (_: Throwable) {
+            emptySet()
+        }
+
         for ((i, block) in ordered.withIndex()) {
             val kind = kinds[i]
             val color = trackerKindColor(kind)
@@ -11949,12 +12629,47 @@ class MainActivity : AppCompatActivity() {
                 )
             }
 
-            card.addView(TextView(this).apply {
+            val nameView = TextView(this).apply {
                 text = name
                 textSize = 18f
                 setTextColor(Color.WHITE)
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
-            })
+            }
+
+            if (isSpecial || name !in userAdded) {
+                card.addView(nameView)
+            } else {
+                // Small bin at the top right of every real tracker card.
+                val binSize = (40 * density).toInt()
+                val bin = TextView(this).apply {
+                    gravity = android.view.Gravity.CENTER
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.parseColor("#2A1519"))
+                        cornerRadius = 8f * density
+                        setStroke(maxOf(1, (1.5f * density).toInt()), Color.parseColor("#EF5350"))
+                    }
+                    setOnClickListener {
+                        showRemoveTrackerConfirm(torrentIndex, name, contentText, cards)
+                    }
+                }
+                TabIcons.apply(bin, "trash", 20, 0)
+                bin.setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
+
+                val titleRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                titleRow.addView(
+                    nameView,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                )
+                titleRow.addView(
+                    bin,
+                    LinearLayout.LayoutParams(binSize, binSize).apply {
+                        marginStart = (8 * density).toInt()
+                    }
+                )
+                card.addView(titleRow)
+            }
 
             val left = android.text.SpannableStringBuilder()
 
@@ -11985,7 +12700,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 kind == 1 || kind == 3 -> addLeft(status, color, true)
                 else -> {
-                    addLeft(status, color, true)
+                    addLeft(if (kind == 4 && status.startsWith("Working")) "Warning" else status, color, true)
                     if (message !in quietMessages) addLeft(message, color, false)
                     addLeft(lastError, color, false)
                 }
@@ -12155,6 +12870,13 @@ class MainActivity : AppCompatActivity() {
     // Shows the time lines (Elapsed / Time active / Seeding time / Time to
     // complete) in purple on the General and Statistics tabs. Display only;
     // the text itself is unchanged.
+    // The picture in front of "Change Save Folder" (res/drawable-nodpi/ic_savefolder.png).
+    private fun saveFolderPicture(button: Button) {
+        val d = androidx.core.content.ContextCompat.getDrawable(this, R.drawable.ic_savefolder)
+            ?: return
+        TabIcons.applyPicture(button, d, 26, 8)
+    }
+
     // The "Auto-refresh: Every 1 second" picture (res/drawable-nodpi/ic_autorefresh.png).
     private fun autoRefreshDrawable(sizeDp: Int = 30): android.graphics.drawable.Drawable? {
         val d = androidx.core.content.ContextCompat.getDrawable(this, R.drawable.ic_autorefresh)
