@@ -67,6 +67,8 @@ class TorrentService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var lastNetworkCaps: NetworkCapabilities? = null
 
+    private var lastNetworkReason: String? = null
+
     override fun onCreate() {
         super.onCreate()
 
@@ -202,18 +204,19 @@ class TorrentService : Service() {
 
         networkCallback = null
         networkBlockedReason = null
+        lastNetworkReason = null
     }
 
     private fun applyNetworkPolicy() {
         val mode = connectionPrefs().getString("network_mode", "both") ?: "both"
         val caps = lastNetworkCaps
 
-        val reason: String? = if (mode == "both") {
+        val netReason: String? = if (mode == "both") {
             null
         } else if (caps == null) {
             // No network at all: nothing can transfer anyway, so leave the
             // current state alone until a network shows up.
-            networkBlockedReason
+            lastNetworkReason
         } else {
             val onWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
                     caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
@@ -227,6 +230,10 @@ class TorrentService : Service() {
                 null
             }
         }
+
+        lastNetworkReason = netReason
+        // The network setting wins; otherwise the power settings decide.
+        val reason: String? = netReason
 
         if (reason == networkBlockedReason) return
 

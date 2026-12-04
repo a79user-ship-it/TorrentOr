@@ -816,12 +816,13 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.rgb(13, 71, 161))
-            setPadding(8, 8, 8, 8)
+            // Same size as the Torrent details bar on every screen.
+            setPadding(8, 32, 8, 32)
             elevation = 12f
 
             addView(TextView(this@MainActivity).apply {
                 text = "\u2190"
-                textSize = 26f
+                textSize = 30f
                 setTextColor(Color.WHITE)
                 setPadding(28, 12, 28, 12)
                 applyBarPressFlash(this)
@@ -836,8 +837,9 @@ class MainActivity : AppCompatActivity() {
 
             addView(TextView(this@MainActivity).apply {
                 text = "Back"
-                textSize = 18f
+                textSize = 24f
                 setTextColor(Color.WHITE)
+                setPadding(12, 0, 0, 0)
             })
         }
 

@@ -1067,7 +1067,8 @@ object WebUiServer {
         }
         return "{\"torrents\":$torrents,\"dht\":$dhtOn,\"pex\":$pexOn,\"lsd\":$lsdOn" +
                 ",\"free\":" + jsonString(freeText) + ",\"usedPct\":" + jsonString(usedPctText) + ",\"low\":" + freeLow +
-                ",\"freeBytes\":" + freeBytesNum + ",\"thresholdBytes\":" + thresholdBytesNum + "}"
+                ",\"freeBytes\":" + freeBytesNum + ",\"thresholdBytes\":" + thresholdBytesNum +
+                ",\"pausedReason\":" + jsonString(TorrentService.networkBlockedReason ?: "") + "}"
     }
 
     private fun jsonString(value: String): String {
@@ -4008,6 +4009,11 @@ object WebUiServer {
     transition: border-color 0.15s, box-shadow 0.15s;
   }
   select { flex: 0 1 auto; min-width: 0; cursor: pointer; }
+  /* The add box: the clear (x) button is hidden while it is empty, so the
+     placeholder may use that room, and it is a little smaller so the whole
+     hint shows on a phone. */
+  #magnetInput:placeholder-shown { padding-right: 12px !important; text-overflow: ellipsis; }
+  #magnetInput::placeholder { font-size: 11.5px; letter-spacing: -0.1px; }
   input[type=text]:focus, input[type=number]:focus, input[type=password]:focus,
   select:focus, textarea:focus {
     border-color: var(--accent);
@@ -4161,7 +4167,11 @@ object WebUiServer {
   #statusBar .sbSep { color: #8A93A3; }
   #freeSpace { font-size: 14px; margin: 0 0 8px 0; white-space: pre-line; }
   #freeSpace.low { color: #FF5252; }
-  #trkBtn { background: none; border: none; color: #9AA4B2; font-size: 26px; line-height: 1; padding: 0 10px 0 0; cursor: pointer; vertical-align: middle; }
+  #trkBtn { background: none; border: none; color: #9AA4B2; font-size: 26px; line-height: 1; padding: 0; cursor: pointer; vertical-align: middle; }
+  #trkBtnWrap { display: flex; flex-direction: column; align-items: center; margin-right: 10px; cursor: pointer; }
+  #trkBtnWrap .thRing { width: 22px; height: 22px; border: 2px solid #FFB300; border-radius: 50%; color: #FFB300;
+    font-size: 9px; font-weight: 700; display: flex; align-items: center; justify-content: center; margin-top: 2px; }
+  #trkBtnWrap .thTxt { font-size: 10px; line-height: 1.1; color: #C5CAD1; text-align: center; margin-top: 2px; }
   #trkBtn.on { color: #4FD1C5; }
   #trkTitleRow { display: flex; align-items: center; }
   #refreshBtn { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; background: #1D2530;
@@ -4169,8 +4179,15 @@ object WebUiServer {
     font-weight: 600; cursor: pointer; }
   #refreshBtn svg { width: 20px; height: 20px; fill: #FFB300; }
   #refreshBtn.spin svg { animation: metaSpin 0.6s linear 1; }
-  @media (max-width: 380px) { #refreshBtn .lbl { display: none; } #refreshBtn { padding: 8px 10px; } }
+  #refreshBtn .lbl { color: #FFB300; }
+  /* Same press feedback as the app: icon and text turn white while pressed
+     and during the spin, then go back to amber. */
+  #refreshBtn:active svg, #refreshBtn.spin svg { fill: #FFFFFF; }
+  #refreshBtn:active .lbl, #refreshBtn.spin .lbl { color: #FFFFFF; }
+  @media (max-width: 380px) { #refreshBtn { padding: 6px 9px; gap: 4px; font-size: 12px; } #refreshBtn svg { width: 18px; height: 18px; } }
   #trkTitleRow h1 { margin: 0; }
+  /* Name with the version right under its first letter (like the app). */
+  #titleGroup { display: flex; flex-direction: column; align-items: flex-start; align-self: center; }
   #trkScrim { display: none; position: fixed; inset: 0; background: #0009; z-index: 80; }
   #trkPanel { position: fixed; top: 0; bottom: 0; left: 0; width: 280px; max-width: 85vw; background: #11151C;
     border-right: 1px solid rgba(255,255,255,0.12); z-index: 81; overflow-y: auto; transform: translateX(-105%);
@@ -4187,7 +4204,7 @@ object WebUiServer {
 </style>
 </head>
 <body>
-  <div id="trkTitleRow"><button id="trkBtn" type="button" aria-label="Tracker hosts">&#9776;</button><h1>TorrentOr</h1><span id="appVersion" style="margin-left:8px;align-self:flex-end;padding-bottom:5px;font-size:16px;font-weight:600;color:var(--text);">__APP_VERSION__</span><button id="refreshBtn" type="button" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg><span class="lbl">Refresh</span></button></div>
+  <div id="trkTitleRow"><div id="trkBtnWrap"><button id="trkBtn" type="button" aria-label="Tracker hosts">&#9776;</button><span class="thRing">TH</span><span class="thTxt">Tracker<br>Hosts</span></div><div id="titleGroup"><h1>TorrentOr</h1><span id="appVersion" style="margin-left:4px;align-self:flex-start;padding-bottom:0;font-size:16px;font-weight:600;color:var(--text);">__APP_VERSION__</span></div><button id="refreshBtn" type="button" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg><span class="lbl">Refresh</span></button></div>
   <div id="trkScrim"></div>
   <div id="trkPanel"><h2>Trackers</h2><div id="trkRows"></div></div>
 
@@ -4198,11 +4215,12 @@ object WebUiServer {
        history API, since the app's own graph works the same way. -->
   <div id="speedSummary" class="meta" style="margin-bottom:2px;"></div>
   <div id="freeSpace">Free space: --</div>
+  <div id="pauseReason" style="display:none;font-size:14px;color:#FFB300;margin:0 0 8px 0;"></div>
   <canvas id="speedGraphCanvas" width="600" height="230" style="width:100%;height:230px;display:block;margin-bottom:12px;"></canvas>
 
   <div class="row">
     <div style="position:relative;flex:1;min-width:200px;display:flex;">
-      <input type="text" id="magnetInput" placeholder="Paste magnet link or hash" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding-right:38px;">
+      <input type="text" id="magnetInput" placeholder="Paste magnet, hash or .torrent link" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding-right:38px;">
       <button type="button" id="magnetClearBtn" title="Clear" style="display:none;position:absolute;right:6px;top:50%;transform:translateY(-50%);padding:2px 9px;background:none;border:0;box-shadow:none;min-width:0;font-size:20px;font-weight:bold;line-height:1;color:#FF1744;">&times;</button>
     </div>
     <button id="addBtn">Add</button>
@@ -4681,6 +4699,14 @@ function updateFreeSpace(data) {
   if (!el || typeof data.free !== 'string') return;
   el.textContent = 'Free space: ' + data.free + (data.usedPct ? '\n' + data.usedPct : '');
   el.className = data.low ? 'low' : '';
+  // Read-only note: why every transfer is paused (the download network
+  // setting). Hidden when everything is running normally.
+  const pr = document.getElementById('pauseReason');
+  if (pr) {
+    const reason = typeof data.pausedReason === 'string' ? data.pausedReason : '';
+    pr.textContent = reason;
+    pr.style.display = reason ? 'block' : 'none';
+  }
   window.__freeLow = !!data.low;
   window.__freeText = data.free;
   window.__freeBytes = Number(data.freeBytes || 0);
@@ -5304,6 +5330,7 @@ function openTrackerPanel(open) {
 }
 
 document.getElementById('trkBtn').addEventListener('click', function() { openTrackerPanel(!trkOpen); });
+document.getElementById('trkBtnWrap').addEventListener('click', function(e) { if (e.target && e.target.id === 'trkBtn') return; openTrackerPanel(!trkOpen); });
 document.getElementById('trkScrim').addEventListener('click', function() { openTrackerPanel(false); });
 document.getElementById('trkRows').addEventListener('click', function(ev) {
   let el = ev.target;
