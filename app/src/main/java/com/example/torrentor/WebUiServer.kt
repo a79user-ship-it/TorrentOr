@@ -4149,6 +4149,17 @@ object WebUiServer {
     position: fixed; top: 12px; left: 16px; z-index: 60; display: none;
     padding: 8px 14px; font-size: 14px;
   }
+  /* Refresh button on every full-screen panel (top right, same look and
+     press feedback as the one in the main page header). */
+  #floatRefreshBtn { position: fixed; top: 10px; right: 16px; z-index: 60; display: none; align-items: center; gap: 8px;
+    background: #1D2530; border: 1px solid #2C3644; border-radius: 20px; padding: 8px 14px; font-size: 15px;
+    font-weight: 600; cursor: pointer; margin: 0; box-shadow: none; min-width: 0; }
+  #floatRefreshBtn svg { width: 20px; height: 20px; fill: #FFB300; }
+  #floatRefreshBtn .lbl { color: #FFB300; }
+  #floatRefreshBtn.spin svg { animation: metaSpin 0.6s linear 1; }
+  #floatRefreshBtn:active svg, #floatRefreshBtn.spin svg { fill: #FFFFFF; }
+  #floatRefreshBtn:active .lbl, #floatRefreshBtn.spin .lbl { color: #FFFFFF; }
+  @media (max-width: 380px) { #floatRefreshBtn { padding: 6px 9px; gap: 4px; font-size: 12px; } #floatRefreshBtn svg { width: 18px; height: 18px; } }
   #addModal {
     display: none; position: fixed; inset: 0; background: #000a; z-index: 70;
     align-items: center; justify-content: center;
@@ -4654,10 +4665,31 @@ let panelHistoryPushed = false;
 let suppressNextPopstate = false;
 
 function anyPanelOpen() {
-  const uploadOpen = document.getElementById('uploadPanel').style.display === 'block';
-  const filesOpen = document.getElementById('filesPanel').style.display === 'block';
-  return uploadOpen || filesOpen;
+  if (openFilesIndex !== null) return true;
+  let any = false;
+  document.querySelectorAll('.overlayPanel').forEach(function(p) {
+    if (getComputedStyle(p).display !== 'none') any = true;
+  });
+  return any;
 }
+
+// Keeps one history entry in step with "some full-screen view is open"
+// (torrent tabs, Backup, Statistics, RSS, ...), so the phone's back button
+// closes the view instead of leaving the page. Runs a moment after any
+// open / close, so switching straight from one view to another does not pop
+// the entry in between.
+function syncPanelHistory() {
+  const open = anyPanelOpen();
+  if (open && !panelHistoryPushed) {
+    panelHistoryPushed = true;
+    try { history.pushState({ webuiPanel: true }, ''); } catch (e) {}
+  } else if (!open && panelHistoryPushed) {
+    panelHistoryPushed = false;
+    suppressNextPopstate = true;
+    try { history.back(); } catch (e) {}
+  }
+}
+setInterval(syncPanelHistory, 250);
 
 function notePanelOpened() {
   if (panelHistoryPushed) return;
@@ -4666,10 +4698,7 @@ function notePanelOpened() {
 }
 
 function notePanelsMaybeClosed() {
-  if (!panelHistoryPushed || anyPanelOpen()) return;
-  panelHistoryPushed = false;
-  suppressNextPopstate = true;
-  try { history.back(); } catch (e) {}
+  setTimeout(syncPanelHistory, 150);
 }
 
 window.addEventListener('popstate', function() {
@@ -4686,9 +4715,19 @@ window.addEventListener('popstate', function() {
     cancelUpload();
   }
 
+  // The small Add window sits on top of everything: close it first.
+  const addModalEl = document.getElementById('addModal');
+  if (addModalEl && addModalEl.style.display === 'flex') {
+    const cb = document.getElementById('addModalCloseBtn');
+    if (cb) cb.click();
+  }
+
   if (openFilesIndex !== null) {
     toggleFiles(openFilesIndex);
   }
+
+  // Any other full-screen view (Backup, Statistics, RSS, ...).
+  try { closeAllFeaturePanels(); } catch (e) {}
 });
 
 // Bottom strip: "DHT PEX LSD | seeds: 7 . peers: 42". The dots are green
@@ -9013,6 +9052,24 @@ document.getElementById('refreshBtn').addEventListener('click', async function()
   floatBtn.textContent = '+ Add';
   document.body.appendChild(floatBtn);
 
+  // Refresh (icon + text) at the top right of every full-screen panel: a
+  // copy of the header button that presses it, so it does the same thing.
+  const headerRefresh = document.getElementById('refreshBtn');
+  let floatRefresh = null;
+  if (headerRefresh) {
+    floatRefresh = headerRefresh.cloneNode(true);
+    floatRefresh.id = 'floatRefreshBtn';
+    floatRefresh.classList.remove('spin');
+    document.body.appendChild(floatRefresh);
+    floatRefresh.addEventListener('click', function() {
+      floatRefresh.classList.remove('spin');
+      void floatRefresh.offsetWidth;
+      floatRefresh.classList.add('spin');
+      headerRefresh.click();
+      setTimeout(function() { floatRefresh.classList.remove('spin'); }, 700);
+    });
+  }
+
   const modal = document.createElement('div');
   modal.id = 'addModal';
   modal.innerHTML =
@@ -9053,12 +9110,17 @@ document.getElementById('refreshBtn').addEventListener('click', async function()
 
   // Show the button only while some full-screen panel is open.
   setInterval(function() {
-    if (isOpen()) { floatBtn.style.display = 'none'; return; }
+    if (isOpen()) {
+      floatBtn.style.display = 'none';
+      if (floatRefresh) floatRefresh.style.display = 'none';
+      return;
+    }
     let any = false;
     document.querySelectorAll('.overlayPanel').forEach(function(p) {
       if (getComputedStyle(p).display !== 'none') any = true;
     });
     floatBtn.style.display = any ? 'block' : 'none';
+    if (floatRefresh) floatRefresh.style.display = any ? 'inline-flex' : 'none';
   }, 300);
 })();
 </script>
