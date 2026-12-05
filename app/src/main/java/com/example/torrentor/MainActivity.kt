@@ -13681,8 +13681,26 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 6)
         }
 
-        fun check(text: String, initial: Boolean, onChange: (Boolean) -> Unit) = CheckBox(this).apply {
+        fun check(
+            text: String,
+            initial: Boolean,
+            icon: String? = null,
+            onChange: (Boolean) -> Unit
+        ) = CheckBox(this).apply {
             this.text = text
+            if (icon != null) {
+                // The icon sits between the box and the label.
+                val d = TabIcons.inlineDrawable(this, icon, 22)
+                if (d != null) {
+                    val sb = android.text.SpannableStringBuilder("\uFFFC  ")
+                    sb.setSpan(
+                        CenteredImageSpan(d), 0, 1,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    sb.append(text)
+                    this.text = sb
+                }
+            }
             setTextColor(Color.WHITE)
             isChecked = initial
             setOnCheckedChangeListener { _, checked -> onChange(checked) }
@@ -13731,7 +13749,18 @@ class MainActivity : AppCompatActivity() {
         root.addView(heading("Notification types"))
 
         for (type in NotificationSettings.EVENT_TYPES) {
-            root.addView(check(type.label, NotificationSettings.isTypeEnabled(this, type.id)) {
+            val typeIcon = when {
+                type.label.startsWith("Download started") -> "download"
+                type.label.startsWith("Download completed") -> "check"
+                type.label.startsWith("Download failed") -> "selectnone"
+                type.label.startsWith("Torrent paused") -> "pause"
+                type.label.startsWith("Torrent resumed") -> "play"
+                type.label.startsWith("Seeding started") -> "upload"
+                type.label.startsWith("Low storage") -> "storage"
+                type.label.contains("error", ignoreCase = true) -> "trackers"
+                else -> null
+            }
+            root.addView(check(type.label, NotificationSettings.isTypeEnabled(this, type.id), typeIcon) {
                 NotificationSettings.setTypeEnabled(this, type.id, it)
             })
         }
@@ -13745,7 +13774,8 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(check(
             "Show a progress notification for each torrent",
-            NotificationSettings.progressEnabled(this)
+            NotificationSettings.progressEnabled(this),
+            "statistics"
         ) { NotificationSettings.setProgressEnabled(this, it) })
 
         val intervalButton = Button(this).apply {
@@ -13770,12 +13800,13 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(heading("Sound"))
 
-        root.addView(check("Play sound for alerts", NotificationSettings.soundEnabled(this)) {
+        root.addView(check("Play sound for alerts", NotificationSettings.soundEnabled(this), "sound") {
             NotificationSettings.setSoundEnabled(this, it)
         })
         root.addView(check(
             "Silent mode (no sound or vibration for any alert)",
-            NotificationSettings.silentMode(this)
+            NotificationSettings.silentMode(this),
+            "mute"
         ) { NotificationSettings.setSilentMode(this, it) })
         root.addView(note("Progress notifications are always silent."))
 
@@ -13823,9 +13854,26 @@ class MainActivity : AppCompatActivity() {
                     !NotificationSettings.isTorrentDisabled(this@MainActivity, hashes[it])
                 }
 
+                // Each name gets the magnet icon in front of it.
+                val probe = TextView(this@MainActivity)
+                val iconNames: Array<CharSequence> = Array(names.size) { idx ->
+                    val d = TabIcons.inlineDrawable(probe, "magnet", 22)
+                    if (d == null) {
+                        names[idx]
+                    } else {
+                        val sb = android.text.SpannableStringBuilder("\uFFFC  ")
+                        sb.setSpan(
+                            CenteredImageSpan(d), 0, 1,
+                            android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                        )
+                        sb.append(names[idx])
+                        sb
+                    }
+                }
+
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("Notify about (unchecked = off)")
-                    .setMultiChoiceItems(names.toTypedArray(), checked) { _, which, isChecked ->
+                    .setMultiChoiceItems(iconNames, checked) { _, which, isChecked ->
                         NotificationSettings.setTorrentDisabled(
                             this@MainActivity, hashes[which], !isChecked
                         )

@@ -429,6 +429,16 @@ object TabIcons {
             f("M9 2.5h4a1 1 0 0 1 1 1V5H8V3.5a1 1 0 0 1 1-1z", "#B0BEC5"),
             f("M12.4 8.5L8.8 13.6h2.6L10.6 18l3.6-5.2h-2.6z", "#FFFFFF")
         ),
+        "sound" to listOf(
+            f("M3 9h4l5-4v14l-5-4H3z", "#42A5F5"),
+            s("M15.5 9a4.5 4.5 0 0 1 0 6", "#42A5F5", 2.2f),
+            s("M18.3 6.3a8.5 8.5 0 0 1 0 11.4", "#90CAF9", 2.2f)
+        ),
+        "mute" to listOf(
+            f("M3 9h4l5-4v14l-5-4H3z", "#78909C"),
+            s("M15 9.5l6 6", "#EF5350", 2.4f),
+            s("M21 9.5l-6 6", "#EF5350", 2.4f)
+        ),
         "move" to listOf(
             f("M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "#FFB000"),
             f("M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z", "#FFC400"),
@@ -572,6 +582,16 @@ object TabIcons {
                 it.width
             )
         }
+    }
+
+    // A coloured icon as a plain picture, for putting inside text with an
+    // image span (checkbox labels). Null for an unknown name.
+    fun inlineDrawable(view: TextView, name: String, sizeDp: Int = 22): Drawable? {
+        val layers = themedLayers(view, name, ICONS[name] ?: return null)
+        val size = (sizeDp * view.resources.displayMetrics.density).toInt()
+        val d = ColorIconDrawable(layers, size, 0, view, 3)
+        d.setBounds(0, 0, size, size)
+        return d
     }
 
     // A picture (bitmap) icon in front of the text, positioned like apply().
