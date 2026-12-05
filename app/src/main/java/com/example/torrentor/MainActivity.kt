@@ -1997,9 +1997,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     filterTitle.text = "Filter: $activeFilter"
                     updateTorrentList()
-
-                    // Same landing spot as before: the filter row.
-                    mainScrollView?.post { mainScrollView?.scrollTo(0, filterTitle.top) }
+                    // The screen stays where it is, so the filter buttons
+                    // do not move away from under the finger.
                 }
             }
         }

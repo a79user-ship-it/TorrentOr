@@ -4160,6 +4160,24 @@ object WebUiServer {
   #floatRefreshBtn:active svg, #floatRefreshBtn.spin svg { fill: #FFFFFF; }
   #floatRefreshBtn:active .lbl, #floatRefreshBtn.spin .lbl { color: #FFFFFF; }
   @media (max-width: 380px) { #floatRefreshBtn { padding: 6px 9px; gap: 4px; font-size: 12px; } #floatRefreshBtn svg { width: 18px; height: 18px; } }
+  /* Selection bar: top row = cancel + count, bottom row = four big buttons.
+     App-blue band, full width; the buttons keep their normal colours. */
+  #selectActionsRow { background: #0D47A1; margin: 0 -16px 14px -16px; padding: 12px 16px; flex-wrap: wrap !important; gap: 10px 8px !important; }
+  #selectActionsRow .selBreak { display: none; }
+  #selectActionsRow .selBarBtn { min-height: 56px; font-size: 16px; border-radius: 14px; margin: 0; padding: 8px 10px;
+    white-space: nowrap; background-color: var(--bg); background-image: linear-gradient(var(--accent-dim), var(--accent-dim)); }
+  #selectActionsRow #selCancelBtn { width: 56px; flex: none; }
+  #selectActionsRow .selBarBtn.sel4 { flex: 1 1 0; min-width: 0; }
+  #selCount { color: #FFFFFF !important; }
+  #selectActionsRow .selBarBtn svg { width: 24px; height: 24px; margin-right: 6px; }
+  #selectActionsRow button[data-icon="pause"].selBarBtn svg,
+  #selectActionsRow button[data-icon="play"].selBarBtn svg { margin-right: 0; }
+  #selCount { flex: 1 1 calc(100% - 64px) !important; font-size: 18px; font-weight: 700; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; color: #ECEFF1; }
+  #selMoreMenu { display: none; position: absolute; right: 16px; top: 100%; margin-top: 4px; border-top: 3px solid #0D47A1 !important; width: 270px; max-width: 92vw;
+    background: #151B24; border: 1px solid #2C3644; border-radius: 14px; padding: 8px;
+    flex-direction: column; gap: 6px; box-shadow: 0 8px 24px #000a; z-index: 26;
+    max-height: calc(100vh - 150px); overflow-y: auto; }
+  #selMoreMenu button { width: 100%; justify-content: flex-start; text-align: left; margin: 0; }
   /* [ ] around the active filter's name */
   .fbr { color: #1565E0; }
   #addModal {
@@ -4229,7 +4247,7 @@ object WebUiServer {
   <div id="speedSummary" class="meta" style="margin-bottom:2px;"></div>
   <div id="freeSpace">Free space: --</div>
   <div id="pauseReason" style="display:none;font-size:14px;color:#FFB300;margin:0 0 8px 0;"></div>
-  <canvas id="speedGraphCanvas" width="600" height="230" style="width:100%;height:230px;display:block;margin-bottom:12px;"></canvas>
+  <canvas id="speedGraphCanvas" width="600" height="320" style="width:100%;height:320px;display:block;margin-bottom:12px;"></canvas>
 
   <div class="row">
     <div style="position:relative;flex:1;min-width:200px;display:flex;">
@@ -4512,19 +4530,25 @@ object WebUiServer {
        Resume/Remove Selected), looping the same single-torrent calls
        the app itself loops over selectedTorrents. Hidden until Select
        Torrents is turned on. -->
-  <div class="row" id="selectActionsRow" style="display:none;flex-wrap:wrap;position:sticky;top:0;z-index:25;background:var(--bg);padding:8px 0;">
-    <button class="secondary" data-icon="selectall" onclick="selectAllVisibleTorrents()">Select All</button>
-    <button class="secondary" data-icon="selectnone" onclick="selectNoneTorrents()">Select None</button>
-    <button class="secondary" data-icon="recheck" onclick="batchAction('recheck')">Force Recheck Selected</button>
-    <button class="secondary" data-icon="reannounce" onclick="batchAction('reannounce')">Force Reannounce Selected</button>
-    <button class="secondary" data-icon="pause" onclick="batchAction('pause')">Pause Selected</button>
-    <button class="secondary" data-icon="play" onclick="batchAction('resume')">Resume Selected</button>
-    <button class="secondary" onclick="queueMove('top')">To Top</button>
-    <button class="secondary" onclick="queueMove('up')">Up</button>
-    <button class="secondary" onclick="queueMove('down')">Down</button>
-    <button class="secondary" onclick="queueMove('bottom')">To Bottom</button>
-    <button class="danger" data-icon="trash" onclick="batchRemove(false)">Remove Selected</button>
-    <button class="danger" data-icon="trash" onclick="batchRemove(true)">Remove Selected + Files</button>
+  <div class="row" id="selectActionsRow" style="display:none;align-items:center;position:sticky;top:0;z-index:25;">
+    <button class="secondary selBarBtn" id="selCancelBtn" aria-label="Cancel selection" title="Cancel selection">&#10005;</button>
+    <span id="selCount">0 selected</span>
+    <span class="selBreak"></span>
+    <button class="secondary selBarBtn sel4" data-icon="selectall" onclick="selectAllVisibleTorrents()">All</button>
+    <button class="secondary selBarBtn sel4" data-icon="pause" aria-label="Pause selected" title="Pause selected" onclick="batchAction('pause')"></button>
+    <button class="secondary selBarBtn sel4" data-icon="play" aria-label="Resume selected" title="Resume selected" onclick="batchAction('resume')"></button>
+    <button class="secondary selBarBtn sel4" id="selMoreBtn" aria-label="More actions" title="More actions">&#8943;</button>
+    <div id="selMoreMenu">
+      <button class="secondary" data-icon="selectnone" onclick="selectNoneTorrents()">Select None</button>
+      <button class="secondary" data-icon="recheck" onclick="batchAction('recheck')">Force Recheck Selected</button>
+      <button class="secondary" data-icon="reannounce" onclick="batchAction('reannounce')">Force Reannounce Selected</button>
+      <button class="secondary" onclick="queueMove('top')">Move To Top</button>
+      <button class="secondary" onclick="queueMove('up')">Move Up</button>
+      <button class="secondary" onclick="queueMove('down')">Move Down</button>
+      <button class="secondary" onclick="queueMove('bottom')">Move To Bottom</button>
+      <button class="danger" data-icon="trash" onclick="batchRemove(false)">Remove Selected</button>
+      <button class="danger" data-icon="trash" onclick="batchRemove(true)">Remove Selected + Files</button>
+    </div>
   </div>
 
   <!-- Feature: "Global Statistics" - same all-time upload/download/
@@ -4667,7 +4691,7 @@ let panelHistoryPushed = false;
 let suppressNextPopstate = false;
 
 function anyPanelOpen() {
-  if (openFilesIndex !== null) return true;
+  if (openFilesIndex !== null || selectMode) return true;
   let any = false;
   document.querySelectorAll('.overlayPanel').forEach(function(p) {
     if (getComputedStyle(p).display !== 'none') any = true;
@@ -4716,6 +4740,9 @@ window.addEventListener('popstate', function() {
   if (document.getElementById('uploadPanel').style.display === 'block') {
     cancelUpload();
   }
+
+  // Selection mode: Back leaves it (same as the Cancel button).
+  if (selectMode) document.getElementById('selectModeBtn').click();
 
   // The small Add window sits on top of everything: close it first.
   const addModalEl = document.getElementById('addModal');
@@ -5584,6 +5611,29 @@ function enterSelectModeWith(index) {
     if (!card) return;
     toggleFiles(Number(card.dataset.tindex));
   });
+})();
+
+// Selection bar: Cancel, live count and the "more actions" menu.
+(function() {
+  const more = document.getElementById('selMoreBtn');
+  const menu = document.getElementById('selMoreMenu');
+  function closeMenu() { menu.style.display = 'none'; }
+  more.addEventListener('click', function(e) {
+    e.stopPropagation();
+    menu.style.display = (menu.style.display === 'flex') ? 'none' : 'flex';
+  });
+  menu.addEventListener('click', function() { closeMenu(); });
+  document.addEventListener('click', function(e) {
+    if (menu.style.display === 'flex' && !menu.contains(e.target)) closeMenu();
+  });
+  document.getElementById('selCancelBtn').addEventListener('click', function() {
+    closeMenu();
+    if (selectMode) document.getElementById('selectModeBtn').click();
+  });
+  setInterval(function() {
+    if (!selectMode) { closeMenu(); return; }
+    document.getElementById('selCount').textContent = selectedTorrents.size + ' selected';
+  }, 200);
 })();
 
 document.getElementById('selectModeBtn').addEventListener('click', function() {
@@ -7664,7 +7714,7 @@ function renderFilesPanel() {
     // there), built in the same visual style as the app's own
     // download/upload SpeedGraphView (rounded dark panel, grid, two
     // smooth gradient-filled lines) so it reads as part of the same app.
-    body = '<canvas id="swarmHealthCanvas" width="600" height="140" style="width:100%;height:140px;display:block;margin-bottom:8px;"></canvas>' +
+    body = '<canvas id="swarmHealthCanvas" width="600" height="300" style="width:100%;height:300px;display:block;margin-bottom:8px;"></canvas>' +
       '<pre id="tabText" style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>';
   } else if (openFilesTab === 'pieces') {
     body = '<pre id="tabText" style="white-space:pre-wrap;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>' +
