@@ -2923,7 +2923,7 @@ class MainActivity : AppCompatActivity() {
 
                         statusText.text = if (outcome.error == null) {
                             "${outcome.providerName}: ${outcome.resultCount} result(s), " +
-                                    "${outcome.elapsedMs} ms   " +
+                                    "${formatMs(outcome.elapsedMs.toLong())} " +
                                     "(${doneNames.size}/${providerNames.size} providers done)"
                         } else {
                             "${outcome.providerName}: ${outcome.error}   " +
@@ -3340,9 +3340,9 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val head = if (st.unavailable) "UNAVAILABLE: ${st.lastError}" else "Working, ${st.lastResponseMs} ms"
+            val head = if (st.unavailable) "UNAVAILABLE: ${st.lastError}" else "Working, ${formatMs(st.lastResponseMs.toLong())}"
             return head + "\nLast success: " + ago(st.lastSuccessMs) +
-                    (if (st.unavailable) "   (response ${st.lastResponseMs} ms)" else "")
+                    (if (st.unavailable) "   (response ${formatMs(st.lastResponseMs.toLong())})" else "")
         }
 
         fun addProviderCard(name: String, isCustom: Boolean) {
@@ -13139,6 +13139,26 @@ class MainActivity : AppCompatActivity() {
             mb >= 1 -> String.format("%.2f MB", mb)
             kb >= 1 -> String.format("%.2f KB", kb)
             else -> "$bytes B"
+        }
+    }
+
+    // A time taken, in the unit that fits: 850 ms, 1.1 s, 1 min 5 s,
+    // 1 h 2 min, 1 d 3 h.
+    private fun formatMs(ms: Long): String {
+        if (ms < 1000) return "$ms ms"
+        val tenths = (ms + 50) / 100
+        if (tenths < 600) {
+            return (tenths / 10).toString() + "." + (tenths % 10) + " s"
+        }
+        val secs = (ms + 500) / 1000
+        val mins = secs / 60
+        val hrs = mins / 60
+        val days = hrs / 24
+        return when {
+            days > 0 -> if (hrs % 24 == 0L) "$days d" else "$days d ${hrs % 24} h"
+            hrs > 0 -> if (mins % 60 == 0L) "$hrs h" else "$hrs h ${mins % 60} min"
+            secs % 60 == 0L -> "$mins min"
+            else -> "$mins min ${secs % 60} s"
         }
     }
 

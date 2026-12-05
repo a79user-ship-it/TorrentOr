@@ -4160,6 +4160,8 @@ object WebUiServer {
   #floatRefreshBtn:active svg, #floatRefreshBtn.spin svg { fill: #FFFFFF; }
   #floatRefreshBtn:active .lbl, #floatRefreshBtn.spin .lbl { color: #FFFFFF; }
   @media (max-width: 380px) { #floatRefreshBtn { padding: 6px 9px; gap: 4px; font-size: 12px; } #floatRefreshBtn svg { width: 18px; height: 18px; } }
+  /* [ ] around the active filter's name */
+  .fbr { color: #1565E0; }
   #addModal {
     display: none; position: fixed; inset: 0; background: #000a; z-index: 70;
     align-items: center; justify-content: center;
@@ -5209,13 +5211,39 @@ let activeFilter = 'All';
 let torrentSearchQuery = '';
 let sortMode = 'None';
 
+// The active filter's name is shown in [brackets], like in the app.
+function updateFilterLabels() {
+  document.querySelectorAll('[data-filter]').forEach(function(btn) {
+    const name = btn.dataset.filter;
+    const on = (name === activeFilter);
+    const svg = btn.querySelector('svg');
+    if (!svg) return;
+    while (svg.nextSibling) btn.removeChild(svg.nextSibling);
+    if (on) {
+      const l = document.createElement('span');
+      l.className = 'fbr';
+      l.textContent = '[';
+      const r = document.createElement('span');
+      r.className = 'fbr';
+      r.textContent = ']';
+      btn.appendChild(l);
+      btn.appendChild(document.createTextNode(name));
+      btn.appendChild(r);
+    } else {
+      btn.appendChild(document.createTextNode(name));
+    }
+  });
+}
+
 function setActiveFilter(filter) {
   activeFilter = filter;
   document.querySelectorAll('[data-filter]').forEach(function(btn) {
     btn.style.outline = (btn.dataset.filter === filter) ? '2px solid #4FD1C5' : 'none';
   });
+  updateFilterLabels();
   render(lastTorrents);
 }
+updateFilterLabels();
 
 // Mirrors torrentMatchesFilter(line): text search first, then status.
 function torrentMatchesFilter(t) {
@@ -6351,6 +6379,21 @@ async function osHistoryClear() {
   osRefreshHistory(true);
 }
 
+// A time taken, in the unit that fits: 850 ms, 1.1 s, 1 min 5 s, 1 h 2 min.
+function osFmtMs(ms) {
+  ms = Number(ms) || 0;
+  if (ms < 1000) return ms + ' ms';
+  const tenths = Math.floor((ms + 50) / 100);
+  if (tenths < 600) return Math.floor(tenths / 10) + '.' + (tenths % 10) + ' s';
+  const secs = Math.floor((ms + 500) / 1000);
+  const mins = Math.floor(secs / 60);
+  const hrs = Math.floor(mins / 60);
+  const days = Math.floor(hrs / 24);
+  if (days > 0) return days + ' d' + (hrs % 24 ? ' ' + (hrs % 24) + ' h' : '');
+  if (hrs > 0) return hrs + ' h' + (mins % 60 ? ' ' + (mins % 60) + ' min' : '');
+  return mins + ' min' + (secs % 60 ? ' ' + (secs % 60) + ' s' : '');
+}
+
 function osAgo(ms) {
   if (!ms) return 'never';
   const sec = Math.floor((Date.now() - ms) / 1000);
@@ -6377,8 +6420,8 @@ function osRenderProviders() {
   box.innerHTML = onlineSearchProvidersInfo.map(function(p, i) {
     let status;
     if (!p.tested) status = 'Not tested yet';
-    else if (p.unavailable) status = 'UNAVAILABLE: ' + p.lastError + ' (response ' + p.lastResponseMs + ' ms) - last success ' + osAgo(p.lastSuccessMs);
-    else status = 'Working, ' + p.lastResponseMs + ' ms - last success ' + osAgo(p.lastSuccessMs);
+    else if (p.unavailable) status = 'UNAVAILABLE: ' + p.lastError + ' (response ' + osFmtMs(p.lastResponseMs) + ') - last success ' + osAgo(p.lastSuccessMs);
+    else status = 'Working, ' + osFmtMs(p.lastResponseMs) + ' - last success ' + osAgo(p.lastSuccessMs);
 
     return '<div class="card"><label><input type="checkbox" onchange="osProviderToggle(' + i + ', \'enabled\', this.checked)"' +
       (p.enabled ? ' checked' : '') + '> <b>' + escapeHtml(p.name) + '</b></label>' +
