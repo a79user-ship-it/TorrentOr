@@ -56,6 +56,24 @@ class MainActivity : AppCompatActivity() {
     // finger is on the screen, or a tap or a scroll gets lost.
     private var fingerDown = false
     private var fingerDownSince = 0L
+    // How long the last touch was held and when it ended (see the torrent
+    // card's tap handler: a press almost as long as a long-press must not
+    // open the torrent).
+    private var lastTouchHoldMs = 0L
+    private var lastTouchUpAt = 0L
+
+    // Own "hold to select" timer for the torrent cards. It runs from the
+    // handler, not from the card view, so a list refresh that replaces the
+    // card under the finger cannot lose the long-press.
+    private var holdSelectRunnable: Runnable? = null
+    private var holdSelectX = 0f
+    private var holdSelectY = 0f
+    private var holdSelectDone = false
+
+    private fun cancelHoldSelect() {
+        holdSelectRunnable?.let { handler.removeCallbacks(it) }
+        holdSelectRunnable = null
+    }
 
     // No refreshing while the app is not on screen.
     private var uiVisible = true
@@ -228,10 +246,12 @@ class MainActivity : AppCompatActivity() {
             if (defaultStatusBarColor == null) {
                 defaultStatusBarColor = window.statusBarColor
             }
+            // Black family: the Web UI's near-black. Every other theme: plain
+            // black instead of Android's default teal strip.
             window.statusBarColor = if (isBlackFamilyTheme()) {
                 Color.parseColor("#0D1016")
             } else {
-                defaultStatusBarColor ?: window.statusBarColor
+                Color.BLACK
             }
         } catch (_: Throwable) {
         }
@@ -1117,6 +1137,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_MOVE -> {
+                if (holdSelectRunnable != null) {
+                    val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                    val dx = ev.rawX - holdSelectX
+                    val dy = ev.rawY - holdSelectY
+                    if (dx * dx + dy * dy > slop * slop) cancelHoldSelect()
+                }
+            }
+
             android.view.MotionEvent.ACTION_DOWN -> {
                 fingerDown = true
                 fingerDownSince = System.currentTimeMillis()
@@ -1124,6 +1153,10 @@ class MainActivity : AppCompatActivity() {
 
             android.view.MotionEvent.ACTION_UP,
             android.view.MotionEvent.ACTION_CANCEL -> {
+                val now = System.currentTimeMillis()
+                cancelHoldSelect()
+                lastTouchHoldMs = now - fingerDownSince
+                lastTouchUpAt = now
                 fingerDown = false
             }
         }
@@ -2167,11 +2200,16 @@ class MainActivity : AppCompatActivity() {
                         IconMenuItem("Force Recheck", "recheck", true) { forceRecheckSelected.performClick() },
                         IconMenuItem("Reannounce", "reannounce", true) { forceReannounceSelected.performClick() },
                         IconMenuItem("Share Magnet Link", "share", true) { shareSelectedMagnets() },
-                        IconMenuItem("Move...", "move", false) {},
-                        IconMenuItem("to Top", "totop", true) { moveSelectedInQueue("top") },
-                        IconMenuItem("Up", "up", true) { moveSelectedInQueue("up") },
-                        IconMenuItem("Down", "down", true) { moveSelectedInQueue("down") },
-                        IconMenuItem("to Bottom", "tobottom", true) { moveSelectedInQueue("bottom") }
+                        // "Move..." opens a second small menu with the four moves.
+                        IconMenuItem(
+                            "Move...", "move", true,
+                            listOf(
+                                IconMenuItem("to Top", "totop", true) { moveSelectedInQueue("top") },
+                                IconMenuItem("Up", "up", true) { moveSelectedInQueue("up") },
+                                IconMenuItem("Down", "down", true) { moveSelectedInQueue("down") },
+                                IconMenuItem("to Bottom", "tobottom", true) { moveSelectedInQueue("bottom") }
+                            )
+                        ) {}
                     )
                 )
             }
@@ -7143,10 +7181,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val statsText = TextView(this).apply {
-            text = globalStatsBody()
             textSize = 16f
             setTextColor(Color.WHITE)
             setPadding(0, 16, 0, 16)
+            text = styledGlobalStats(this)
         }
 
         val autoRefreshNote = TextView(this).apply {
@@ -7164,7 +7202,7 @@ class MainActivity : AppCompatActivity() {
         val refreshButton = Button(this).apply {
             text = "Refresh"
             setOnClickListener {
-                statsText.text = globalStatsBody()
+                statsText.text = styledGlobalStats(statsText)
             }
         }
 
@@ -7202,7 +7240,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 try {
-                    statsText.text = globalStatsBody()
+                    statsText.text = styledGlobalStats(statsText)
                 } catch (_: Throwable) {
                     // Keep the screen alive even if statistics are temporarily unavailable.
                 }
@@ -7223,6 +7261,33 @@ class MainActivity : AppCompatActivity() {
         }
 
         globalStatsRefreshRunnable = null
+    }
+
+    // The counters text with an icon in front of each line: green up-arrow
+    // for upload, blue down-arrow for download, balance scale for the ratio.
+    private fun styledGlobalStats(view: TextView): CharSequence {
+        val sb = android.text.SpannableStringBuilder()
+        val lines = globalStatsBody().split("\n")
+        for ((i, line) in lines.withIndex()) {
+            val icon = when {
+                line.startsWith("All-time upload") -> "upload"
+                line.startsWith("All-time download") -> "download"
+                line.startsWith("All-time share ratio") -> "ratio"
+                else -> null
+            }
+            val d = if (icon != null) TabIcons.inlineDrawable(view, icon, 22) else null
+            if (d != null) {
+                val start = sb.length
+                sb.append("\uFFFC  ")
+                sb.setSpan(
+                    CenteredImageSpan(d), start, start + 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            sb.append(line)
+            if (i < lines.size - 1) sb.append("\n")
+        }
+        return sb
     }
 
     // The counters part only: the "User statistics" heading and the
@@ -11265,6 +11330,14 @@ class MainActivity : AppCompatActivity() {
         return Pair(totalDown, totalUp)
     }
 
+    private fun startSelectionWith(torrentIndex: Int) {
+        selectMode = true
+        selectedTorrents.clear()
+        selectedTorrents.add(torrentIndex)
+        updateSelectionBar()
+        updateTorrentList()
+    }
+
     private fun updateTorrentList() {
         if (!::listLayout.isInitialized) return
 
@@ -11392,18 +11465,48 @@ class MainActivity : AppCompatActivity() {
                     addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
                 }
 
+                // Hold on the card for a third of a second (without moving) and
+                // selecting starts, even if the system's own long-press never
+                // fires. The listener only watches; it never eats the touch.
+                card.setOnTouchListener { _, ev ->
+                    if (ev.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                        cancelHoldSelect()
+                        holdSelectDone = false
+                        holdSelectX = ev.rawX
+                        holdSelectY = ev.rawY
+                        val r = Runnable {
+                            holdSelectRunnable = null
+                            if (fingerDown && !selectMode) {
+                                holdSelectDone = true
+                                startSelectionWith(torrentIndex)
+                            }
+                        }
+                        holdSelectRunnable = r
+                        handler.postDelayed(r, 350L)
+                    }
+                    false
+                }
+
                 card.setOnClickListener {
-                    showTorrentDetails(torrentIndex)
+                    if (holdSelectDone) {
+                        holdSelectDone = false
+                        return@setOnClickListener
+                    }
+                    // A press held almost as long as a long-press but let go
+                    // a hair early would otherwise open the torrent. Anything
+                    // held longer than a quick tap starts selecting instead.
+                    val justReleased = System.currentTimeMillis() - lastTouchUpAt < 150L
+                    if (justReleased && lastTouchHoldMs > 350L) {
+                        startSelectionWith(torrentIndex)
+                    } else {
+                        showTorrentDetails(torrentIndex)
+                    }
                 }
 
                 // Long-press a torrent to start selecting (like the picture):
                 // selection mode turns on with this torrent already ticked.
                 card.setOnLongClickListener {
-                    selectMode = true
-                    selectedTorrents.clear()
-                    selectedTorrents.add(torrentIndex)
-                    updateSelectionBar()
-                    updateTorrentList()
+                    startSelectionWith(torrentIndex)
                     true
                 }
             }
@@ -11627,7 +11730,9 @@ class MainActivity : AppCompatActivity() {
                             hamburgerView?.setTextColor(Color.WHITE)
                         }
                         trackerDrawerRebuild?.invoke()
-                        if (trackerFilter != null || gone) updateTorrentList()
+                        // Not while a finger is on the list: rebuilding the cards under
+                        // a press loses the long-press (the 1 s refresh catches up).
+                        if ((trackerFilter != null || gone) && !isFingerDown()) updateTorrentList()
                     }
                 }
             } catch (_: Throwable) {
@@ -14166,10 +14271,15 @@ class MainActivity : AppCompatActivity() {
         val label: String,
         val icon: String?,
         val enabled: Boolean,
+        val sub: List<IconMenuItem>? = null,
         val action: () -> Unit
     )
 
-    private fun showIconMenu(anchor: android.view.View, items: List<IconMenuItem>) {
+    private fun showIconMenu(
+        anchor: android.view.View,
+        items: List<IconMenuItem>,
+        parent: android.widget.PopupWindow? = null
+    ) {
         val d = resources.displayMetrics.density
 
         val card = LinearLayout(this).apply {
@@ -14200,16 +14310,32 @@ class MainActivity : AppCompatActivity() {
                 alpha = 1f
 
                 if (item.enabled) {
+                    val rowRef = this
                     setOnClickListener {
-                        popup.dismiss()
-                        item.action()
+                        val sub = item.sub
+                        if (sub != null) {
+                            // Second small menu right under this one.
+                            showIconMenu(rowRef, sub, popup)
+                        } else {
+                            popup.dismiss()
+                            parent?.dismiss()
+                            item.action()
+                        }
                     }
                 }
             }
 
             val icon = item.icon
             if (icon != null) {
-                TabIcons.apply(row, icon, 22, 14, true)
+                // Not the light-blue-theme black version: this menu is dark.
+                TabIcons.apply(row, icon, 22, 14, true, false)
+            }
+            if (item.sub != null) {
+                // Little arrow at the right edge: this item opens another menu.
+                val cd = row.compoundDrawablesRelative
+                row.setCompoundDrawablesRelativeWithIntrinsicBounds(
+                    cd[0], null, ChevronDrawable((18 * d).toInt(), Color.parseColor("#9AA0AA")), null
+                )
             }
 
             card.addView(
@@ -14595,6 +14721,44 @@ class AvailabilityBarView(context: android.content.Context) : android.view.View(
 }
 
 // An inline picture centred on its line of text (the Auto-refresh icon).
+// A small right-pointing triangle, used as the "opens another menu" arrow.
+private class ChevronDrawable(private val sizePx: Int, color: Int) :
+    android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        this.color = color
+        style = android.graphics.Paint.Style.FILL
+    }
+
+    init {
+        setBounds(0, 0, sizePx, sizePx)
+    }
+
+    override fun getIntrinsicWidth(): Int = sizePx
+    override fun getIntrinsicHeight(): Int = sizePx
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        val w = bounds.width().toFloat()
+        val h = bounds.height().toFloat()
+        val path = android.graphics.Path()
+        path.moveTo(bounds.left + w * 0.3f, bounds.top + h * 0.2f)
+        path.lineTo(bounds.left + w * 0.8f, bounds.top + h * 0.5f)
+        path.lineTo(bounds.left + w * 0.3f, bounds.top + h * 0.8f)
+        path.close()
+        canvas.drawPath(path, paint)
+    }
+
+    override fun setAlpha(alpha: Int) {
+        paint.alpha = alpha
+    }
+
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+        paint.colorFilter = colorFilter
+    }
+
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
 private class CenteredImageSpan(d: android.graphics.drawable.Drawable) :
     android.text.style.ImageSpan(d) {
 

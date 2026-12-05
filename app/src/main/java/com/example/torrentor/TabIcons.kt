@@ -251,6 +251,13 @@ object TabIcons {
             f("M3 4h18l-7 8.5V20l-4-2v-5.5z", "#AB47BC")
         ),
         "list" to listOf(
+            // Thin white outline underneath so the icon shows on every theme.
+            s("M9 6h12", "#FFFFFF", 5.0f),
+            s("M9 12h12", "#FFFFFF", 5.0f),
+            s("M9 18h12", "#FFFFFF", 5.0f),
+            fs("M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z", "#FFFFFF", "#FFFFFF", 2.2f),
+            fs("M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z", "#FFFFFF", "#FFFFFF", 2.2f),
+            fs("M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z", "#FFFFFF", "#FFFFFF", 2.2f),
             s("M9 6h12", "#90A4AE", 2.4f),
             s("M9 12h12", "#90A4AE", 2.4f),
             s("M9 18h12", "#90A4AE", 2.4f),
@@ -259,19 +266,32 @@ object TabIcons {
             f("M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z", "#66BB6A")
         ),
         "download" to listOf(
-            s("M12 3v12", "#42A5F5", 3f),
-            s("M6.5 10l5.5 5.5 5.5-5.5", "#42A5F5", 3f),
+            // Thin white outline underneath so the arrow shows on every theme.
+            s("M12 3v12", "#FFFFFF", 5.6f),
+            s("M6.5 10l5.5 5.5 5.5-5.5", "#FFFFFF", 5.6f),
+            s("M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3", "#FFFFFF", 5.2f),
+            s("M12 3v12", "#8BC34A", 3f),
+            s("M6.5 10l5.5 5.5 5.5-5.5", "#8BC34A", 3f),
             s("M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3", "#78909C", 2.6f)
         ),
         "stalled" to listOf(
+            // Thin white outline underneath so the arrows show on every theme.
+            s("M7 20V5", "#FFFFFF", 5.4f),
+            s("M3 9l4-4 4 4", "#FFFFFF", 5.4f),
+            s("M17 4v15", "#FFFFFF", 5.4f),
+            s("M13 15l4 4 4-4", "#FFFFFF", 5.4f),
             s("M7 20V5", "#78909C", 2.8f),
             s("M3 9l4-4 4 4", "#78909C", 2.8f),
             s("M17 4v15", "#8BC34A", 2.8f),
             s("M13 15l4 4 4-4", "#8BC34A", 2.8f)
         ),
         "upload" to listOf(
-            s("M12 15V3", "#66BB6A", 3f),
-            s("M6.5 8.5L12 3l5.5 5.5", "#66BB6A", 3f),
+            // Thin white outline underneath so the arrow shows on every theme.
+            s("M12 15V3", "#FFFFFF", 5.6f),
+            s("M6.5 8.5L12 3l5.5 5.5", "#FFFFFF", 5.6f),
+            s("M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3", "#FFFFFF", 5.2f),
+            s("M12 15V3", "#42A5F5", 3f),
+            s("M6.5 8.5L12 3l5.5 5.5", "#42A5F5", 3f),
             s("M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3", "#78909C", 2.6f)
         ),
         "check" to listOf(
@@ -433,6 +453,15 @@ object TabIcons {
             f("M3 9h4l5-4v14l-5-4H3z", "#42A5F5"),
             s("M15.5 9a4.5 4.5 0 0 1 0 6", "#42A5F5", 2.2f),
             s("M18.3 6.3a8.5 8.5 0 0 1 0 11.4", "#90CAF9", 2.2f)
+        ),
+        "ratio" to listOf(
+            s("M8 21h8", "#78909C", 2.4f),
+            s("M12 4v17", "#78909C", 2.4f),
+            s("M4 7.5h16", "#42A5F5", 2.4f),
+            s("M4 7.5l-2.5 7.5M4 7.5l2.5 7.5", "#AB47BC", 1.4f),
+            s("M20 7.5l-2.5 7.5M20 7.5l2.5 7.5", "#AB47BC", 1.4f),
+            f("M1.5 15h5a2.5 2.5 0 0 1-5 0z", "#AB47BC"),
+            f("M17.5 15h5a2.5 2.5 0 0 1-5 0z", "#AB47BC")
         ),
         "mute" to listOf(
             f("M3 9h4l5-4v14l-5-4H3z", "#78909C"),
@@ -640,9 +669,11 @@ object TabIcons {
         name: String,
         sizeDp: Int = 20,
         gapDp: Int = 8,
-        leftAligned: Boolean = false
+        leftAligned: Boolean = false,
+        themed: Boolean = true
     ) {
-        val layers = themedLayers(view, name, ICONS[name] ?: return)
+        val base = ICONS[name] ?: return
+        val layers = if (themed) themedLayers(view, name, base) else base
         val density = view.resources.displayMetrics.density
         val size = (sizeDp * density).toInt()
         val gap = (gapDp * density).toInt()
