@@ -7665,7 +7665,7 @@ class MainActivity : AppCompatActivity() {
         }
         val waitBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
             isIndeterminate = true
-            indeterminateTintList = android.content.res.ColorStateList.valueOf(Color.rgb(0x3D, 0x8E, 0xE8))
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(waitTeal)
             scaleY = 3f   // thicker bar
         }
 
