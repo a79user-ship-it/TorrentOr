@@ -134,6 +134,7 @@ object TorrentNative {
     external fun saveTorrentFile(hash: String, destFolder: String): String
     external fun forceRecheck(index: Int)
     external fun forceReannounce(index: Int)
+    external fun announceToAllTrackers(hash: String): Boolean
     external fun getTorrentPieces(index: Int): String
     external fun getTorrentPieceSize(index: Int): String
 

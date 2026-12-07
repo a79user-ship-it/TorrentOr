@@ -1813,7 +1813,7 @@ class MainActivity : AppCompatActivity() {
             // to separate it from whatever comes next in the layout.
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                800
+                1100
             ).apply {
                 setMargins(0, 0, 0, 16)
             }
@@ -9056,6 +9056,72 @@ class MainActivity : AppCompatActivity() {
                     "metadata may still be loading. Try again in a moment."
         )
 
+        // Per-torrent "Announce to all trackers" On / Off. libtorrent has no
+        // per-torrent switch for this, so while it is On the service announces
+        // this torrent to every tracker again every 30 minutes (and once now).
+        val announceAllPrefs = getSharedPreferences("torrent_announce_all", MODE_PRIVATE)
+        val announceTorrentRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        val announceTorrentOn = Button(this).apply { tag = "keep_text_color" }
+        val announceTorrentOff = Button(this).apply { tag = "keep_text_color" }
+
+        fun refreshAnnounceTorrentButtons() {
+            val hash = getSafeTorrentHashForAction(torrentIndex)
+            val on = hash.isNotBlank() &&
+                announceAllPrefs.getBoolean(normalizeHashForDateKey(hash), false)
+            announceTorrentOn.text = if (on) "[Announce to all trackers: On]" else "Announce to all trackers: On"
+            announceTorrentOff.text = if (!on) "[Off]" else "Off"
+            if (on) {
+                announceTorrentOn.setTextColor(Color.parseColor("#00E676"))
+                announceTorrentOff.setTextColor(normalButtonTextColors())
+            } else {
+                announceTorrentOn.setTextColor(normalButtonTextColors())
+                announceTorrentOff.setTextColor(Color.parseColor("#FF1744"))
+            }
+        }
+
+        announceTorrentOn.setOnClickListener {
+            val hash = getSafeTorrentHashForAction(torrentIndex)
+            if (hash.isBlank()) {
+                Toast.makeText(this@MainActivity, "Torrent hash not available yet", Toast.LENGTH_SHORT).show()
+            } else {
+                announceAllPrefs.edit().putBoolean(normalizeHashForDateKey(hash), true).apply()
+                val sent = try {
+                    TorrentNative.announceToAllTrackers(hash)
+                } catch (_: Throwable) {
+                    false
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    if (sent) "Announcing to all trackers for this torrent (repeats every 30 min)"
+                    else "On - will announce to all trackers when the torrent is ready",
+                    Toast.LENGTH_SHORT
+                ).show()
+                refreshAnnounceTorrentButtons()
+            }
+        }
+        announceTorrentOff.setOnClickListener {
+            val hash = getSafeTorrentHashForAction(torrentIndex)
+            if (hash.isNotBlank()) {
+                announceAllPrefs.edit().remove(normalizeHashForDateKey(hash)).apply()
+                Toast.makeText(this@MainActivity, "Announce to all trackers turned off for this torrent", Toast.LENGTH_SHORT).show()
+                refreshAnnounceTorrentButtons()
+            }
+        }
+        TabIcons.apply(announceTorrentOn, "announce", 18, 6)
+        TabIcons.apply(announceTorrentOff, "poweroff", 18, 6)
+        announceTorrentRow.addView(
+            announceTorrentOn,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        announceTorrentRow.addView(
+            announceTorrentOff,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.45f)
+        )
+        refreshAnnounceTorrentButtons()
+        announceTorrentRow.post { refreshAnnounceTorrentButtons() }
+
         // Feature 1: per-torrent speed limit override. 0 or blank means
         // no cap of its own for this torrent - the global limit (Speed
         // Limits screen) still applies on top, same as any other torrent.
@@ -9317,7 +9383,7 @@ class MainActivity : AppCompatActivity() {
             true,
             copyMagnet, copyHash, copyHashV2, copyName, copyComment, copyContentPath, shareMagnet, streamButton, pauseButton, resumeButton, deleteButton,
             sequentialButton, firstLastButton, dhtButton, pexButton, lsdButton, applySpeedLimitButton,
-            forceReannounce, forceRecheck, openFolderButton,
+            forceReannounce, forceRecheck, openFolderButton, announceTorrentOn, announceTorrentOff,
             saveTorrentFileButton, changeSaveFolderButton
         )
 
@@ -9340,6 +9406,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(dhtButton)
         root.addView(pexButton)
         root.addView(lsdButton)
+        root.addView(announceTorrentRow)
         root.addView(speedLimitLabel)
         root.addView(uploadLimitInput)
         root.addView(downloadLimitInput)

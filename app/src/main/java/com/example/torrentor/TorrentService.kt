@@ -838,6 +838,7 @@ class TorrentService : Service() {
         // already-applied torrents are skipped via appliedPieceSettingsKeys.
         if (!reapplySavedPieceSettings()) {
             scheduleSavedPieceSettingsRetry()
+            startAnnounceAllTimer()
         }
 
         // Feature 1: same reasoning as the piece-settings call above -
@@ -1004,6 +1005,7 @@ class TorrentService : Service() {
         // retry-until-ready treatment as file selection above.
         if (!reapplySavedPieceSettings()) {
             scheduleSavedPieceSettingsRetry()
+            startAnnounceAllTimer()
         }
 
         // Feature 1: per-torrent speed limit overrides - no metadata
@@ -1288,6 +1290,42 @@ class TorrentService : Service() {
         }
 
         return !pending
+    }
+
+    // Per-torrent "Announce to all trackers: On". Every 30 minutes each
+    // torrent whose switch is On announces to all of its trackers again.
+    private var announceAllTimerStarted = false
+
+    private fun startAnnounceAllTimer() {
+        if (announceAllTimerStarted) return
+        announceAllTimerStarted = true
+
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                try {
+                    val prefs = getSharedPreferences("torrent_announce_all", MODE_PRIVATE)
+                    if (prefs.all.isNotEmpty()) {
+                        val count = getActiveTorrentCount()
+                        for (index in 1..count) {
+                            val hash = try {
+                                TorrentNative.getTorrentHash(index)
+                            } catch (_: Throwable) {
+                                ""
+                            }
+                            if (!isGoodHash(hash)) continue
+                            if (prefs.getBoolean(normalizeHashForKey(hash), false)) {
+                                try {
+                                    TorrentNative.announceToAllTrackers(hash)
+                                } catch (_: Throwable) {
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                }
+                handler.postDelayed(this, 30L * 60L * 1000L)
+            }
+        }, 60L * 1000L)
     }
 
     private fun scheduleSavedPieceSettingsRetry() {

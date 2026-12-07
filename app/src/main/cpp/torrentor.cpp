@@ -5815,6 +5815,42 @@ Java_com_example_torrentor_TorrentNative_forceReannounce(
     }
 }
 
+// Per-torrent "announce to all trackers": libtorrent only has this as a
+// session-wide setting, so for one torrent we ask each of its trackers to
+// announce right now. The app repeats this call on a timer while the
+// torrent's switch is On. Returns false when the torrent is not found.
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_example_torrentor_TorrentNative_announceToAllTrackers(
+        JNIEnv* env,
+        jobject,
+        jstring hashValue) {
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    std::string hash = normalizeHash(toString(env, hashValue));
+    auto handle = findHandleByHash(hash);
+
+    if (!handle.is_valid()) {
+        return JNI_FALSE;
+    }
+
+    try {
+        int count = static_cast<int>(handle.trackers().size());
+        if (count <= 0) {
+            handle.force_reannounce();
+        } else {
+            for (int t = 0; t < count; ++t) {
+                handle.force_reannounce(0, t);
+            }
+        }
+    } catch (...) {
+        return JNI_FALSE;
+    }
+
+    return JNI_TRUE;
+}
+
 extern "C"
 JNIEXPORT jstring JNICALL
 Java_com_example_torrentor_TorrentNative_getNetworkFeaturesStatus(

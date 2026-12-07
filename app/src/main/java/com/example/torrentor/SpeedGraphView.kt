@@ -89,12 +89,12 @@ class SpeedGraphView @JvmOverloads constructor(
         panelRect.set(0f, 0f, w, h)
         canvas.drawRoundRect(panelRect, cornerRadius, cornerRadius, panelPaint)
 
-        // qBittorrent-style dashed grid: 4 horizontal lines and 7 vertical
+        // qBittorrent-style dashed grid: 7 horizontal lines and 7 vertical
         // "columns", all in the same light grey dashes.
         // The first horizontal line runs through the middle of the speed
         // digits, so each "0" sits exactly on a grid crossing.
-        for (i in 1..3) {
-            val y = h * (READOUT_Y + 0.26f * i)
+        for (i in 1..6) {
+            val y = h * (READOUT_Y + 0.13f * i)
             canvas.drawLine(0f, y, w, y, gridPaint)
         }
         // The first two vertical lines pass through the download and upload
