@@ -273,6 +273,10 @@ object UpdateChecker {
             layoutParams = android.widget.LinearLayout.LayoutParams(
                 android.widget.LinearLayout.LayoutParams.MATCH_PARENT, px(activity, 50)
             )
+            when (label) {
+                "DOWNLOAD NOW" -> TabIcons.apply(this, "download", 22, 10)
+                "OK" -> TabIcons.apply(this, "check", 22, 10)
+            }
         }
     }
 
@@ -678,6 +682,10 @@ object UpdateChecker {
             isClickable = true
             setOnClickListener { onClick() }
             layoutParams = android.widget.LinearLayout.LayoutParams(0, wrapH, 1f)
+            when (label) {
+                "SKIP THIS VERSION" -> TabIcons.apply(this, "selectnone", 16, 6)
+                "LATER" -> TabIcons.apply(this, "clock", 16, 6)
+            }
         }
         row.addView(smallLink("SKIP THIS VERSION") {
             prefs.edit().putString("skipped_version", r.tag).apply()

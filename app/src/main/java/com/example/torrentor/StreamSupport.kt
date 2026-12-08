@@ -104,7 +104,9 @@ object StreamSupport {
             "flac" -> "audio/flac"
             "ogg", "oga", "opus" -> "audio/ogg"
             "aac" -> "audio/aac"
-            "txt", "nfo", "sfv", "log", "md", "srt", "vtt", "ass", "ssa", "m3u", "cue" -> "text/plain; charset=utf-8"
+            "txt", "nfo", "sfv", "log", "md", "srt", "vtt", "ass", "ssa", "m3u", "cue",
+            "xml", "json", "csv", "ini", "conf", "cfg", "yml", "yaml", "properties",
+            "html", "htm", "css", "js", "java", "kt", "py", "sql", "gradle", "rc" -> "text/plain; charset=utf-8"
             "jpg", "jpeg" -> "image/jpeg"
             "png" -> "image/png"
             "gif" -> "image/gif"
@@ -129,7 +131,8 @@ object StreamSupport {
         torrentIndex: Int,
         fileIndex: Int,
         rangeHeader: String?,
-        output: OutputStream
+        output: OutputStream,
+        asText: Boolean = false
     ) {
         val info = resolveFile(torrentIndex, fileIndex)
         if (info == null) {
@@ -175,7 +178,7 @@ object StreamSupport {
         val length = if (total == 0L) 0L else end - start + 1
         val header = StringBuilder()
         header.append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
-        header.append("Content-Type: ${contentType(info.file.name)}\r\n")
+        header.append("Content-Type: ${if (asText) "text/plain; charset=utf-8" else contentType(info.file.name)}\r\n")
         header.append("Accept-Ranges: bytes\r\n")
         header.append("Content-Length: $length\r\n")
         if (partial) header.append("Content-Range: bytes $start-$end/$total\r\n")

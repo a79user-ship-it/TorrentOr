@@ -155,6 +155,15 @@ class MainActivity : AppCompatActivity() {
     // showMainScreen() itself right after its own setContentView() call.
     private var isOnMainScreen = false
 
+    // What the phone's Back button does on a screen that sits one level
+    // below another in-app screen (the RSS feed screen goes back to the
+    // feed list). A screen sets nextScreenBackAction just before it calls
+    // setContentView; the shared setContentView hook then makes it the
+    // active one, and any other screen clears it. Null means Back goes to
+    // the main screen as before.
+    private var screenBackAction: (() -> Unit)? = null
+    private var nextScreenBackAction: (() -> Unit)? = null
+
     // Which field the visible torrent list is ordered by. This only
     // changes display order; it never changes the native list index used
     // for Pause/Resume/Remove actions, since those are resolved from the
@@ -311,6 +320,30 @@ class MainActivity : AppCompatActivity() {
                 outlineColor()
             )
         }
+    }
+
+    // A background that changes colour while it is pressed: a light wash
+    // (dark wash on a light theme) that spreads from the finger. content is
+    // the normal background, or null for a row that has none.
+    private fun withPressFeedback(
+        content: android.graphics.drawable.Drawable?,
+        radiusPx: Float,
+        onDarkSurface: Boolean = false
+    ): android.graphics.drawable.Drawable {
+        val mask = android.graphics.drawable.GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = radiusPx
+        }
+
+        val lightTheme = !onDarkSurface &&
+                androidx.core.graphics.ColorUtils.calculateLuminance(cardColor()) > 0.5
+        val wash = if (lightTheme) Color.argb(70, 0, 0, 0) else Color.argb(95, 255, 255, 255)
+
+        return android.graphics.drawable.RippleDrawable(
+            android.content.res.ColorStateList.valueOf(wash),
+            content,
+            mask
+        )
     }
 
     private fun torrentCardBackground(): android.graphics.drawable.GradientDrawable {
@@ -475,7 +508,7 @@ class MainActivity : AppCompatActivity() {
             text == "Open" -> "files"
             text == "Open Site" -> "connection"
             text == "History" -> "clock"
-            text == "Remove Feed" -> "trash"
+            text == "Remove Feed" -> "trashred"
             text == "Test" -> "speed"
             text == ".. (Up)" -> "back"
             else -> null
@@ -608,7 +641,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val dialog = AlertDialog.Builder(this)
+        val dialog = IconDialogBuilder(this)
             .setTitle(title)
             .setAdapter(adapter, null)
             .create()
@@ -659,6 +692,17 @@ class MainActivity : AppCompatActivity() {
     // the bottom of the screen) the page scrolls so the "Filter: ..." row
     // is at the top, with the matching torrents right beneath it.
     private var scrollToFilterNext = false
+
+    // Pressing a filter button changes the list height. A short list (for
+    // example "No torrents in Stalled") makes the page scroll up on its own,
+    // and the old position was lost when the list got long again. These two
+    // remember where the page was before it was squeezed, so it goes back
+    // there: filterWantedScrollY is that position, filterClampedScrollY is
+    // where the page actually ended up. If the page is still at the clamped
+    // spot at the next press, the user has not scrolled since, so the
+    // wanted position is still the right one.
+    private var filterWantedScrollY = 0
+    private var filterClampedScrollY = -1
     private var filterTitleView: TextView? = null
 
     private fun rememberMainScroll() {
@@ -763,6 +807,10 @@ class MainActivity : AppCompatActivity() {
                     isEnabled = false
                     onBackPressedDispatcher.onBackPressed()
                     isEnabled = true
+                } else if (screenBackAction != null) {
+                    val back = screenBackAction
+                    screenBackAction = null
+                    back?.invoke()
                 } else {
                     val orphan = pendingMagnetIndex
                     if (orphan > 0) {
@@ -821,6 +869,8 @@ class MainActivity : AppCompatActivity() {
         if (view == null || view.tag == "has_bar") {
             super.setContentView(view)
             isOnMainScreen = false
+            screenBackAction = nextScreenBackAction
+            nextScreenBackAction = null
             return
         }
 
@@ -879,6 +929,8 @@ class MainActivity : AppCompatActivity() {
 
         super.setContentView(wrapper)
         isOnMainScreen = false
+        screenBackAction = nextScreenBackAction
+        nextScreenBackAction = null
     }
 
     // The screen's own bottom "Back" button, if it has one.
@@ -1200,7 +1252,7 @@ class MainActivity : AppCompatActivity() {
             askedStorageAccess = true
             AppLog.warning("Storage access (all files) is not granted, downloads may fail")
 
-            AlertDialog.Builder(this)
+            IconDialogBuilder(this)
                 .setTitle("Allow storage access")
                 .setMessage(
                     "TorrentOr saves downloads to your Download folder. " +
@@ -1410,24 +1462,72 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        // Theme numbers: where you are now, and which theme each arrow goes to.
+        val themeCount = themeOrder.size
+        val themeNow = themeOrder.indexOf(
+            getSharedPreferences("prefs", MODE_PRIVATE).getString("theme_color", "blue")
+        ).coerceAtLeast(0)
+        // White numbers, except on the two light button colours (Orange and
+        // Light Blue) where white would be hard to read: dark there.
+        val themeNumberColor =
+            if (themeOrder[themeNow] == "orange" || themeOrder[themeNow] == "blue")
+                Color.parseColor("#0A1A33")
+            else
+                Color.WHITE
+        val themePrevNumber = (themeNow - 1 + themeCount) % themeCount + 1
+        val themeNextNumber = (themeNow + 1) % themeCount + 1
+
         val themeButton = Button(this).apply {
-            text = "Switch Theme: ${currentThemeName()}"
+            val numberPart = "${themeNow + 1}/$themeCount"
+            val full = "Switch Theme: ${currentThemeName()}  $numberPart"
+            text = android.text.SpannableString(full).apply {
+                setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    full.length - numberPart.length, full.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                setSpan(
+                    android.text.style.ForegroundColorSpan(themeNumberColor),
+                    full.length - numberPart.length, full.length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
             setOnClickListener { switchTheme(1) }
         }
 
         val themePrevButton = Button(this).apply {
-            text = "\u25C0"
+            val full = "\u25C0 $themePrevNumber"
+            text = android.text.SpannableString(full).apply {
+                setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    2, full.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                setSpan(
+                    android.text.style.ForegroundColorSpan(themeNumberColor),
+                    2, full.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
             minWidth = 0
             minimumWidth = 0
-            setPadding(36, paddingTop, 36, paddingBottom)
+            setPadding(24, paddingTop, 24, paddingBottom)
             setOnClickListener { switchTheme(-1) }
         }
 
         val themeNextButton = Button(this).apply {
-            text = "\u25B6"
+            val full = "$themeNextNumber \u25B6"
+            text = android.text.SpannableString(full).apply {
+                setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    0, themeNextNumber.toString().length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                setSpan(
+                    android.text.style.ForegroundColorSpan(themeNumberColor),
+                    0, themeNextNumber.toString().length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
             minWidth = 0
             minimumWidth = 0
-            setPadding(36, paddingTop, 36, paddingBottom)
+            setPadding(24, paddingTop, 24, paddingBottom)
             setOnClickListener { switchTheme(1) }
         }
 
@@ -1603,7 +1703,7 @@ class MainActivity : AppCompatActivity() {
 
                 val count = selectedTorrents.size
 
-                AlertDialog.Builder(this@MainActivity)
+                IconDialogBuilder(this@MainActivity)
                     .setTitle("Remove Selected Torrents?")
                     .setMessage("Choose how you want to remove $count selected torrent(s).")
                     .setNegativeButton("Cancel", null)
@@ -2029,9 +2129,45 @@ class MainActivity : AppCompatActivity() {
                         b.text = if (activeFilter == n) "[$n]" else n
                     }
                     filterTitle.text = "Filter: $activeFilter"
+
+                    val sv = mainScrollView
+                    val wantY = if (sv == null) {
+                        0
+                    } else if (filterClampedScrollY >= 0 && sv.scrollY == filterClampedScrollY) {
+                        filterWantedScrollY
+                    } else {
+                        sv.scrollY
+                    }
+
                     updateTorrentList()
-                    // The screen stays where it is, so the filter buttons
-                    // do not move away from under the finger.
+
+                    // The screen stays where it was, so the filter buttons
+                    // do not move away from under the finger. Once the new
+                    // list is laid out, go back to the remembered position
+                    // (the page may have been scrolled up by a short list).
+                    if (sv != null) {
+                        val listener = object : android.view.View.OnLayoutChangeListener {
+                            override fun onLayoutChange(
+                                v: android.view.View?,
+                                left: Int, top: Int, right: Int, bottom: Int,
+                                oldLeft: Int, oldTop: Int, oldRight: Int, oldBottom: Int
+                            ) {
+                                sv.removeOnLayoutChangeListener(this)
+                                sv.scrollTo(0, wantY)
+                                filterWantedScrollY = wantY
+                                filterClampedScrollY = sv.scrollY
+                            }
+                        }
+                        sv.addOnLayoutChangeListener(listener)
+                        // If nothing changes size there is no layout: do the
+                        // same once, a moment later.
+                        sv.postDelayed({
+                            sv.removeOnLayoutChangeListener(listener)
+                            sv.scrollTo(0, wantY)
+                            filterWantedScrollY = wantY
+                            filterClampedScrollY = sv.scrollY
+                        }, 60)
+                    }
                 }
             }
         }
@@ -2072,7 +2208,7 @@ class MainActivity : AppCompatActivity() {
         TabIcons.apply(forceReannounceSelected, "reannounce")
         TabIcons.apply(pauseSelected, "pause")
         TabIcons.apply(resumeSelected, "play")
-        TabIcons.apply(removeSelected, "trash")
+        TabIcons.apply(removeSelected, "trashred")
         TabIcons.apply(sortButton, "sort")
         TabIcons.apply(selectModeButton, "select")
         TabIcons.apply(pasteMagnet, "copy")
@@ -2185,7 +2321,17 @@ class MainActivity : AppCompatActivity() {
 
             addView(barItem("\u2610") { selectNoneButton.performClick() })
             addView(barItem("\u2611") { selectAllButton.performClick() })
-            addView(barItem("\uD83D\uDDD1") { removeSelected.performClick() })
+            addView(barItem("\uFFFC") { removeSelected.performClick() }.also { v ->
+                val icon = TabIcons.inlineDrawable(v, "trashred", 30)
+                if (icon != null) {
+                    val sp = android.text.SpannableString("\uFFFC")
+                    sp.setSpan(
+                        CenteredImageSpan(icon), 0, 1,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    v.text = sp
+                }
+            })
             addView(barItem("\u25B6") { resumeSelected.performClick() })
 
             val menuAnchor = barItem("\u22EE") {}
@@ -2605,7 +2751,10 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(mainRoot)
         isOnMainScreen = true
+        screenBackAction = null
+        nextScreenBackAction = null
         mainScrollView = outerScroll
+        filterClampedScrollY = -1
         updateSelectionBar()
         updateTorrentList()
 
@@ -3118,7 +3267,7 @@ class MainActivity : AppCompatActivity() {
         results: List<TorrentSearchResult>,
         onApply: (SearchFilters) -> Unit
     ) {
-        val builder = AlertDialog.Builder(this)
+        val builder = IconDialogBuilder(this)
         val ctx = builder.context
 
         var providers = current.providers
@@ -3169,7 +3318,7 @@ class MainActivity : AppCompatActivity() {
                 }.toTypedArray()
                 val checked = BooleanArray(names.size) { names[it] in providers }
 
-                AlertDialog.Builder(this@MainActivity)
+                IconDialogBuilder(this@MainActivity)
                     .setTitle("Show results from (none checked = all)")
                     .setMultiChoiceItems(labels, checked) { _, which, isChecked ->
                         checked[which] = isChecked
@@ -3195,13 +3344,10 @@ class MainActivity : AppCompatActivity() {
                     .distinct().sorted()
                 val options = (listOf("Any") + cats).toTypedArray()
 
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Category")
-                    .setItems(options) { _, which ->
-                        category = if (which == 0) "" else options[which]
-                        text = categoryText()
-                    }
-                    .show()
+                showChoiceDialog("Category", "Filter", options.map { Choice(it) }) { which ->
+                    category = if (which == 0) "" else options[which]
+                    text = categoryText()
+                }
             }
         }
 
@@ -3210,13 +3356,10 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val options = (listOf("Any") + SearchFilters.FILE_TYPES).toTypedArray()
 
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("File type (guessed from name)")
-                    .setItems(options) { _, which ->
-                        fileType = if (which == 0) "" else options[which]
-                        text = typeText()
-                    }
-                    .show()
+                showChoiceDialog("File type (guessed from name)", "Filter", options.map { Choice(it) }) { which ->
+                    fileType = if (which == 0) "" else options[which]
+                    text = typeText()
+                }
             }
         }
 
@@ -3257,7 +3400,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val builder = AlertDialog.Builder(this)
+        val builder = IconDialogBuilder(this)
         val ctx = builder.context
         var dialog: AlertDialog? = null
 
@@ -3419,11 +3562,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             val favButton = Button(this).apply {
-                text = if (OnlineSearchManager.isFavorite(this@MainActivity, name)) "★ Favorite" else "☆ Favorite"
+                fun showFavState(isFav: Boolean) {
+                    text = if (isFav) "Favorite" else "Not favorite"
+                    TabIcons.apply(this, if (isFav) "star" else "staroff", 20, 8)
+                }
+                showFavState(OnlineSearchManager.isFavorite(this@MainActivity, name))
                 setOnClickListener {
                     val now = !OnlineSearchManager.isFavorite(this@MainActivity, name)
                     OnlineSearchManager.setFavorite(this@MainActivity, name, now)
-                    text = if (now) "★ Favorite" else "☆ Favorite"
+                    showFavState(now)
                 }
             }
 
@@ -3457,7 +3604,7 @@ class MainActivity : AppCompatActivity() {
                     addView(Button(this@MainActivity).apply {
                         text = "Remove"
                         setOnClickListener {
-                            AlertDialog.Builder(this@MainActivity)
+                            IconDialogBuilder(this@MainActivity)
                                 .setTitle("Remove search provider?")
                                 .setMessage("Remove \"$name\"? This cannot be undone.")
                                 .setPositiveButton("Remove") { _, _ ->
@@ -3905,7 +4052,7 @@ class MainActivity : AppCompatActivity() {
                 val feedCard = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(16, 16, 16, 16)
-                    background = roundedCardBackground()
+                    background = withPressFeedback(roundedCardBackground(), 22f)
 
                     layoutParams = LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.MATCH_PARENT,
@@ -3917,6 +4064,28 @@ class MainActivity : AppCompatActivity() {
                     // a tap anywhere on the card opens the feed
                     setOnClickListener {
                         showRssFeedScreen(feed)
+                    }
+
+                    // press and hold: a small menu for this feed
+                    setOnLongClickListener {
+                        showIconMenu(
+                            this,
+                            listOf(
+                                IconMenuItem("Refresh", "refreshteal", true) {
+                                    startFeedRefresh(feed)
+                                },
+                                IconMenuItem("Open", "folder", true) {
+                                    showRssFeedScreen(feed)
+                                },
+                                IconMenuItem("Edit", "edit", true) {
+                                    showEditFeedScreen(feed)
+                                },
+                                IconMenuItem("Remove", "trashred", true) {
+                                    confirmRemoveFeed(feed) { refreshUi() }
+                                }
+                            )
+                        )
+                        true
                     }
                 }
 
@@ -4016,10 +4185,7 @@ class MainActivity : AppCompatActivity() {
         val addFeedButton = Button(this).apply {
             text = "Add Feed"
             setOnClickListener {
-                showAddFeedDialog {
-                    refreshUi()
-                    startRefresh(true)
-                }
+                showEditFeedScreen(null)
             }
         }
 
@@ -4042,7 +4208,7 @@ class MainActivity : AppCompatActivity() {
                     .indexOf(RssManager.loadIntervalMinutes(this@MainActivity))
                     .let { if (it < 0) 0 else it }
 
-                AlertDialog.Builder(this@MainActivity)
+                IconDialogBuilder(this@MainActivity)
                     .setTitle("Refresh feeds")
                     .setSingleChoiceItems(labels, currentIndex) { dialog, which ->
                         val minutes = options[which]
@@ -4136,6 +4302,11 @@ class MainActivity : AppCompatActivity() {
     // One feed in its own screen: all its items, each with an Add button,
     // and the buttons for this feed (Refresh, Add all, Auto-download, Remove).
     private fun showRssFeedScreen(feed: String) {
+        // Phone Back goes to the feed list, not the main screen.
+        nextScreenBackAction = {
+            stopRssUiRefresh()
+            showRssScreen()
+        }
         stopNetworkFeaturesAutoRefresh()
         stopStorageAutoRefresh()
         stopGlobalStatsAutoRefresh()
@@ -4451,7 +4622,7 @@ class MainActivity : AppCompatActivity() {
 
         removeFeedButton.setOnClickListener {
             // Ask first, a removed feed and its saved items are gone.
-            AlertDialog.Builder(this)
+            IconDialogBuilder(this)
                 .setTitle("Remove RSS feed?")
                 .setMessage("This feed and its saved items will be removed:\n\n$feed")
                 .setNegativeButton("Cancel", null)
@@ -4532,16 +4703,152 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // One row of showChoiceDialog.
+    private class Choice(val label: String, val hint: String? = null, val icon: String? = null)
+
+    // A list-style dialog that is easy to read: the title sits in its own
+    // header with a teal line under it, every option is a tall row with an
+    // icon and an optional grey hint, thin lines separate the rows, and
+    // Cancel is its own row at the bottom.
+    private fun showChoiceDialog(
+        title: String,
+        kind: String?,
+        choices: List<Choice>,
+        onPick: (Int) -> Unit
+    ) {
+        val d = resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+        val teal = Color.parseColor("#4FD1C5")
+        var dialogRef: AlertDialog? = null
+
+        fun line(color: Int, heightDp: Int, sideDp: Int = 0): android.view.View {
+            return android.view.View(this).apply {
+                setBackgroundColor(color)
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    maxOf(1, dp(heightDp))
+                ).apply { setMargins(dp(sideDp), 0, dp(sideDp), 0) }
+            }
+        }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#2B2E36"))
+                cornerRadius = 14f * d
+            }
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(12))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#343845"))
+                val r = 14f * d
+                cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            }
+        }
+
+        if (kind != null) {
+            header.addView(TextView(this).apply {
+                text = kind
+                textSize = 12f
+                setTextColor(Color.parseColor("#90A4AE"))
+            })
+        }
+
+        header.addView(TextView(this).apply {
+            text = title
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            maxLines = 3
+            ellipsize = android.text.TextUtils.TruncateAt.END
+        })
+
+        root.addView(header)
+        root.addView(line(teal, 2))
+
+        fun makeRow(label: String, hint: String?, icon: String?, labelColor: Int, onClick: () -> Unit): TextView {
+            return TextView(this).apply {
+                val sb = android.text.SpannableStringBuilder(label)
+                sb.setSpan(
+                    android.text.style.ForegroundColorSpan(labelColor),
+                    0, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                if (!hint.isNullOrBlank()) {
+                    val start = sb.length + 1
+                    sb.append("\n").append(hint)
+                    sb.setSpan(
+                        android.text.style.RelativeSizeSpan(0.8f),
+                        start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    sb.setSpan(
+                        android.text.style.ForegroundColorSpan(Color.parseColor("#90A4AE")),
+                        start, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                text = sb
+                textSize = 16f
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                minHeight = dp(56)
+                setPadding(dp(18), dp(10), dp(18), dp(10))
+                background = withPressFeedback(null, 0f, true)
+                isClickable = true
+                if (icon != null) TabIcons.apply(this, icon, 26, 14, true)
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        choices.forEachIndexed { i, c ->
+            if (i > 0) list.addView(line(Color.parseColor("#4A4F5C"), 1, 16))
+            list.addView(makeRow(c.label, c.hint, c.icon, Color.WHITE) {
+                dialogRef?.dismiss()
+                onPick(i)
+            })
+        }
+
+        // A long list scrolls instead of pushing Cancel off the screen.
+        val maxListHeight = (resources.displayMetrics.heightPixels * 0.55f).toInt()
+        list.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(
+                (resources.displayMetrics.widthPixels * 0.8f).toInt(),
+                android.view.View.MeasureSpec.AT_MOST
+            ),
+            android.view.View.MeasureSpec.UNSPECIFIED
+        )
+
+        root.addView(ScrollView(this).apply {
+            addView(list)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                minOf(list.measuredHeight, maxListHeight).coerceAtLeast(dp(56))
+            )
+        })
+
+        root.addView(line(teal, 2))
+        root.addView(makeRow("Cancel", null, "selectnone", teal) { dialogRef?.dismiss() })
+
+        val dlg = IconDialogBuilder(this).setView(root).create()
+        dialogRef = dlg
+        dlg.window?.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+        )
+        dlg.show()
+    }
+
     // Press and hold on a feed item: open its page on the torrent website,
     // or copy its link.
     private fun showRssItemMenu(item: RssManager.RssItem) {
         val webPage = RssManager.itemWebPage(item)
 
-        val labels = mutableListOf<String>()
+        val labels = mutableListOf<Choice>()
         val actions = mutableListOf<() -> Unit>()
 
         if (webPage.isNotBlank()) {
-            labels.add("Open on the torrent website")
+            labels.add(Choice("Open on the torrent website", "Opens the page in your browser", "connection"))
             actions.add { openWebPage(webPage) }
         }
 
@@ -4550,9 +4857,9 @@ class MainActivity : AppCompatActivity() {
         if (copyText.isNotBlank()) {
             labels.add(
                 if (copyText.startsWith("magnet:", ignoreCase = true)) {
-                    "Copy magnet link"
+                    Choice("Copy magnet link", "Copies it to the clipboard", "copy")
                 } else {
-                    "Copy link"
+                    Choice("Copy link", "Copies it to the clipboard", "copy")
                 }
             )
 
@@ -4569,13 +4876,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        AlertDialog.Builder(this)
-            .setTitle(item.title)
-            .setItems(labels.toTypedArray()) { _, which ->
-                actions[which]()
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
+        showChoiceDialog(item.title, "Feed item", labels) { which -> actions[which]() }
     }
 
     // Opens a web address in the browser. Only http and https are allowed,
@@ -4611,32 +4912,204 @@ class MainActivity : AppCompatActivity() {
         rssUiRefreshRunnable = null
     }
 
-    private fun showAddFeedDialog(onAdded: () -> Unit) {
-        val input = EditText(this).apply {
-            hint = "https://example.com/feed.xml"
-            setHintTextColor(Color.LTGRAY)
-            setTextColor(Color.WHITE)
+    // Marks every item of a feed as already added, so nothing in it is
+    // picked up by auto-download. Returns how many items were newly marked.
+    // Asks first - a removed feed and its saved items are gone.
+    private fun confirmRemoveFeed(feed: String, onRemoved: () -> Unit) {
+        IconDialogBuilder(this)
+            .setTitle("Remove RSS feed?")
+            .setMessage("This feed and its saved items will be removed:\n\n$feed")
+            // Remove on the left, Cancel on the right.
+            .setNegativeButton("Remove") { _, _ ->
+                removeRssFeed(feed)
+                RssManager.removeFeedData(this, feed)
+                AppLog.info("RSS: feed removed: $feed")
+                Toast.makeText(this, "Feed removed", Toast.LENGTH_SHORT).show()
+                onRemoved()
+            }
+            .setPositiveButton("Cancel", null)
+            .showTracked()
+    }
+
+    // Edit feed screen: title, address, auto-download and the keyword /
+    // regular expression filter for auto-download.
+    // editFeed == null means the Add feed screen: same fields, empty.
+    private fun showEditFeedScreen(editFeed: String?) {
+        val adding = editFeed == null
+        val feed = editFeed ?: ""
+        stopRssUiRefresh()
+
+        // Phone Back goes to the feed list.
+        nextScreenBackAction = { showRssScreen() }
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 32, 32, 32)
+            setBackgroundColor(bgColor())
         }
 
-        AlertDialog.Builder(this)
-            .setTitle("Add RSS Feed")
-            .setMessage("Enter the feed URL. Every item of the feed gets an Add button.")
-            .setView(input)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Add") { _, _ ->
-                val url = input.text.toString().trim()
+        fun fieldLabel(text: String) = TextView(this).apply {
+            this.text = text
+            textSize = 13f
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 16, 0, 0)
+        }
 
-                if (url.isEmpty()) {
-                    Toast.makeText(this, "Enter a feed URL", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+        val heading = TextView(this).apply {
+            text = if (adding) "Add feed" else "Edit feed"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 8)
+        }
+
+        val titleInput = EditText(this).apply {
+            hint = "(feed title, optional)"
+            if (!adding) setText(RssManager.loadCustomTitle(this@MainActivity, feed))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            setSingleLine(true)
+        }
+
+        val urlInput = EditText(this).apply {
+            hint = "(feed url)  https://example.com/feed.xml"
+            if (!adding) setText(feed)
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                    android.text.InputType.TYPE_TEXT_VARIATION_URI
+        }
+
+        val autoCheck = CheckBox(this).apply {
+            text = "Download torrents published in this feed automatically"
+            setTextColor(Color.WHITE)
+            isChecked = !adding && RssManager.isAutoDownload(this@MainActivity, feed)
+            setPadding(0, 12, 0, 12)
+        }
+
+        val filterInput = EditText(this).apply {
+            hint = "(keyword1, keyword2)"
+            if (!adding) setText(RssManager.loadFilter(this@MainActivity, feed))
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.LTGRAY)
+        }
+
+        val filterHelp = TextView(this).apply {
+            text = "Items will only be added if the filter matches the torrent name. " +
+                    "With several keywords, every one of them must be in the name."
+            textSize = 12f
+            setTextColor(Color.LTGRAY)
+            setPadding(4, 2, 0, 8)
+        }
+
+        val regexCheck = CheckBox(this).apply {
+            text = "Use regular expressions"
+            setTextColor(Color.WHITE)
+            isChecked = !adding && RssManager.loadFilterIsRegex(this@MainActivity, feed)
+            setPadding(0, 12, 0, 12)
+        }
+
+        val saveButton = Button(this).apply {
+            text = "Save"
+            setOnClickListener {
+                val newUrl = urlInput.text.toString().trim()
+                val filterText = filterInput.text.toString().trim()
+
+                if (newUrl.isEmpty()) {
+                    Toast.makeText(this@MainActivity, "Enter a feed URL", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
                 }
 
-                addRssFeed(url)
-                AppLog.info("RSS: feed added: $url")
-                Toast.makeText(this, "Feed added", Toast.LENGTH_SHORT).show()
-                onAdded()
+                val feeds = loadRssFeeds()
+
+                if (newUrl != feed && feeds.contains(newUrl)) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Feed already added",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@setOnClickListener
+                }
+
+                if (regexCheck.isChecked && filterText.isNotEmpty()) {
+                    try {
+                        Regex(filterText)
+                    } catch (_: Throwable) {
+                        Toast.makeText(this@MainActivity, "That regular expression is not valid", Toast.LENGTH_LONG).show()
+                        return@setOnClickListener
+                    }
+                }
+
+                if (adding) {
+                    addRssFeed(newUrl)
+                    RssManager.saveCustomTitle(this@MainActivity, newUrl, titleInput.text.toString())
+                    RssManager.saveFilter(this@MainActivity, newUrl, filterText, regexCheck.isChecked)
+                    if (autoCheck.isChecked) {
+                        RssManager.setAutoDownload(this@MainActivity, newUrl, true)
+                    }
+                    AppLog.info("RSS: feed added: $newUrl")
+                    Toast.makeText(this@MainActivity, "Feed added", Toast.LENGTH_SHORT).show()
+                    Thread {
+                        try {
+                            RssManager.refreshFeed(applicationContext, newUrl, true)
+                        } catch (_: Throwable) {
+                        }
+                    }.start()
+                    showRssScreen()
+                    return@setOnClickListener
+                }
+
+                var target = feed
+
+                if (newUrl != feed) {
+                    saveRssFeeds(feeds.map { if (it == feed) newUrl else it })
+                    RssManager.moveFeedData(this@MainActivity, feed, newUrl)
+                    target = newUrl
+                }
+
+                RssManager.saveCustomTitle(this@MainActivity, target, titleInput.text.toString())
+                RssManager.saveFilter(this@MainActivity, target, filterText, regexCheck.isChecked)
+
+                if (autoCheck.isChecked != RssManager.isAutoDownload(this@MainActivity, target)) {
+                    RssManager.setAutoDownload(this@MainActivity, target, autoCheck.isChecked)
+                }
+
+                Toast.makeText(this@MainActivity, "Feed saved", Toast.LENGTH_SHORT).show()
+
+                if (newUrl != feed) {
+                    // the new address has no items yet: read it now
+                    Thread {
+                        try {
+                            RssManager.refreshFeed(applicationContext, newUrl, true)
+                        } catch (_: Throwable) {
+                        }
+                    }.start()
+                }
+
+                showRssScreen()
             }
-            .showTracked()
+        }
+        TabIcons.apply(saveButton, "save", 20, 8)
+
+        val backButton = Button(this).apply {
+            text = "Back to feeds"
+            setOnClickListener { showRssScreen() }
+        }
+
+        root.addView(heading)
+        root.addView(fieldLabel("Feed title (optional)"))
+        root.addView(titleInput)
+        root.addView(fieldLabel("Feed URL"))
+        root.addView(urlInput)
+        root.addView(autoCheck)
+        root.addView(fieldLabel("Keywords"))
+        root.addView(filterInput)
+        root.addView(filterHelp)
+        root.addView(regexCheck)
+        root.addView(saveButton)
+        root.addView(backButton)
+
+        setContentView(ScrollView(this).apply { addView(root) })
     }
 
     private fun loadRssFeeds(): List<String> {
@@ -4668,7 +5141,7 @@ class MainActivity : AppCompatActivity() {
         statusText: TextView,
         onFinished: () -> Unit = {}
     ) {
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Add all items?")
             .setMessage(
                 "Add all ${items.size} item(s) of this feed to your downloads?\n\n" +
@@ -4733,7 +5206,7 @@ class MainActivity : AppCompatActivity() {
             ""
         }
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Auto-download new items?")
             .setMessage(
                 "Every new item that appears in this feed from now on is added to your " +
@@ -5746,7 +6219,8 @@ class MainActivity : AppCompatActivity() {
 
         val needText = if (neededBytes > 0L) " This download needs ${formatSize(neededBytes)}." else ""
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
+            .setIcon(TabIcons.inlineDrawable(TextView(this), "lowstorage", 32))
             .setTitle("Low Disk Space")
             .setMessage(
                 "Only ${formatSize(free)} free on this device.$needText " +
@@ -5906,7 +6380,7 @@ class MainActivity : AppCompatActivity() {
         // (instead of passing one straight to setNeutralButton) keeps this
         // dialog open; Use This Folder / Cancel keep their normal
         // dismiss-on-tap behavior, which is what's wanted for those two.
-        val dialog = AlertDialog.Builder(this)
+        val dialog = IconDialogBuilder(this)
             .setTitle("Choose Folder")
             .setView(root)
             .setPositiveButton("Use This Folder") { _, _ ->
@@ -5935,7 +6409,7 @@ class MainActivity : AppCompatActivity() {
             hint = "Folder name"
         }
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("New Folder")
             .setView(input)
             .setPositiveButton("Create") { _, _ ->
@@ -8376,14 +8850,16 @@ class MainActivity : AppCompatActivity() {
             // Both kinds in this torrent: let the user pick what to play.
             val list = videos + audios
             val labels = list.map {
-                (if (it.isVideo) "\uD83C\uDFAC " else "\uD83C\uDFB5 ") + it.name + " (" + formatSize(it.size) + ")"
-            }.toTypedArray()
+                Choice(
+                    it.name,
+                    (if (it.isVideo) "Video" else "Audio") + " - " + formatSize(it.size),
+                    if (it.isVideo) "stream" else "sound"
+                )
+            }
 
-            AlertDialog.Builder(this)
-                .setTitle("Stream which file?")
-                .setItems(labels) { _, which -> streamCandidate(torrentIndex, list[which], beforeStart) }
-                .setNegativeButton("Cancel", null)
-                .show()
+            showChoiceDialog("Stream which file?", "Stream", labels) { which ->
+                streamCandidate(torrentIndex, list[which], beforeStart)
+            }
             return
         }
 
@@ -8393,7 +8869,8 @@ class MainActivity : AppCompatActivity() {
     private fun streamCandidate(torrentIndex: Int, c: StreamCandidate, beforeStart: (() -> Unit)? = null) {
         val problem = StreamSupport.spaceProblem(torrentIndex, c.idx)
         if (problem != null) {
-            AlertDialog.Builder(this)
+            IconDialogBuilder(this)
+                .setIcon(TabIcons.inlineDrawable(TextView(this), "lowstorage", 32))
                 .setTitle("Low Disk Space")
                 .setMessage("$problem Stream anyway?")
                 .setPositiveButton("Stream anyway") { _, _ ->
@@ -8408,6 +8885,26 @@ class MainActivity : AppCompatActivity() {
 
         beforeStart?.invoke()
         openStreamPlayer(torrentIndex, c.idx, c.name, c.isVideo)
+    }
+
+    // Shows any file as plain text in a text viewer or the browser, even while
+    // it is still downloading (an xml, an apk, a database...).
+    private fun openStreamText(torrentIndex: Int, fileIdx: Int, fileName: String) {
+        val url = StreamServer.urlFor(torrentIndex, fileIdx, fileName, true)
+        if (url == null) {
+            Toast.makeText(this, "Could not start the stream server", Toast.LENGTH_LONG).show()
+            return
+        }
+
+        val view = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(url), "text/plain")
+        }
+
+        try {
+            startActivity(Intent.createChooser(view, "View as text with"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "No app found to show text", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun openStreamPlayer(torrentIndex: Int, fileIdx: Int, fileName: String, isVideo: Boolean) {
@@ -8669,7 +9166,7 @@ class MainActivity : AppCompatActivity() {
                 clearContent()
 
                 val stats = try {
-                    TorrentNative.getTorrentStatistics(torrentIndex) +
+                    TorrentNative.fixTimeLines(TorrentNative.getTorrentStatistics(torrentIndex), this@MainActivity, torrentIndex) +
                         "\n\nAuto-refresh: Every 1 second"
                 } catch (e: Throwable) {
                     "Could not load statistics"
@@ -9365,7 +9862,7 @@ class MainActivity : AppCompatActivity() {
         TabIcons.apply(streamButton, "stream", 18, 6)
         TabIcons.apply(pauseButton, "pause", 18, 6)
         TabIcons.apply(resumeButton, "play", 18, 6)
-        TabIcons.apply(deleteButton, "trash", 18, 6)
+        TabIcons.apply(deleteButton, "trashred", 18, 6)
         TabIcons.apply(sequentialButton, "sequential", 18, 6)
         TabIcons.apply(firstLastButton, "flag", 18, 6)
         TabIcons.apply(dhtButton, "network", 18, 6)
@@ -9623,7 +10120,7 @@ class MainActivity : AppCompatActivity() {
             "Pieces" -> showPiecesDetails(torrentIndex, contentText)
             "Statistics" -> {
                 contentText.text = highlightTimeLines(try {
-                    TorrentNative.getTorrentStatistics(torrentIndex) +
+                    TorrentNative.fixTimeLines(TorrentNative.getTorrentStatistics(torrentIndex), this@MainActivity, torrentIndex) +
                         "\n\nAuto-refresh: Every 1 second"
                 } catch (e: Throwable) {
                     "Could not load statistics"
@@ -9914,7 +10411,7 @@ class MainActivity : AppCompatActivity() {
         text.append("Completed: ").append(completedDate).append("\n")
 
         val timeLines = try {
-            TorrentNative.localiseLastSeen(TorrentNative.getTorrentTimeLines(torrentIndex))
+            TorrentNative.localiseLastSeen(TorrentNative.fixTimeLines(TorrentNative.getTorrentTimeLines(torrentIndex), this@MainActivity, torrentIndex))
         } catch (_: Throwable) {
             ""
         }
@@ -10527,7 +11024,23 @@ class MainActivity : AppCompatActivity() {
                 buttonsRow.addView(streamFileButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 row.addView(buttonsRow)
             } else {
-                row.addView(openButton)
+                // Any other file (xml, apk, sqlite...): can also be viewed as
+                // plain text while it is still downloading.
+                val textFileButton = Button(this).apply {
+                    text = "View as text"
+                    setOnClickListener {
+                        openStreamText(torrentIndex, index, name.substringAfterLast('/'))
+                    }
+                }
+                TabIcons.apply(textFileButton, "log", 18, 6)
+                deepBlueButtons(true, textFileButton)
+
+                val buttonsRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                }
+                buttonsRow.addView(openButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                buttonsRow.addView(textFileButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(buttonsRow)
             }
 
             fileListLayout.addView(row)
@@ -10595,7 +11108,7 @@ class MainActivity : AppCompatActivity() {
         contentText: TextView
     ) {
         if (selected.isEmpty()) {
-            AlertDialog.Builder(this)
+            IconDialogBuilder(this)
                 .setTitle("No files selected")
                 .setMessage("This will pause downloading all files in this torrent. Continue?")
                 .setNegativeButton("Cancel", null)
@@ -10804,16 +11317,14 @@ class MainActivity : AppCompatActivity() {
         fileListLayout: LinearLayout,
         contentText: TextView
     ) {
-        val options = arrayOf(
-            "Open",
-            "Share",
-            "Delete",
-            "Rename"
+        val options = listOf(
+            Choice("Open", "Opens it with another app", "files"),
+            Choice("Share", "Sends it to another app", "share"),
+            Choice("Delete", "Removes the file from the phone", "trashred"),
+            Choice("Rename", "Changes the file name", "edit")
         )
 
-        AlertDialog.Builder(this)
-            .setTitle(file.name)
-            .setItems(options) { _, which ->
+        showChoiceDialog(file.name, "File", options) { which ->
                 when (which) {
                     0 -> openDownloadedFile(file)
                     1 -> shareDownloadedFile(file)
@@ -10830,8 +11341,7 @@ class MainActivity : AppCompatActivity() {
                         contentText
                     )
                 }
-            }
-            .show()
+        }
     }
 
     private fun shareDownloadedFile(file: File) {
@@ -10888,7 +11398,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Delete file?")
             .setMessage(file.name)
             .setNegativeButton("Cancel", null)
@@ -10949,7 +11459,7 @@ class MainActivity : AppCompatActivity() {
             setSelection(file.nameWithoutExtension.length)
         }
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Rename file")
             .setView(input)
             .setNegativeButton("Cancel", null)
@@ -11611,7 +12121,7 @@ class MainActivity : AppCompatActivity() {
 
             TabIcons.apply(pause, "pause", 18, 6)
             TabIcons.apply(resume, "play", 18, 6)
-            TabIcons.apply(remove, "trash", 18, 6)
+            TabIcons.apply(remove, "trashred", 18, 6)
             buttonRow.addView(pause)
             buttonRow.addView(resume)
             buttonRow.addView(remove)
@@ -12123,7 +12633,7 @@ class MainActivity : AppCompatActivity() {
             showMainScreen()
         }
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Remove Torrent?")
             .setMessage("Choose how you want to remove this torrent.")
             .setNegativeButton("Cancel", null)
@@ -12159,7 +12669,7 @@ class MainActivity : AppCompatActivity() {
             showMainScreen()
         }
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Delete Torrent?")
             .setMessage("Choose how you want to delete this torrent.")
             .setNegativeButton("Cancel", null)
@@ -12470,7 +12980,7 @@ class MainActivity : AppCompatActivity() {
         })
         box.addView(body)
 
-        val dialog = AlertDialog.Builder(this).setView(box).create()
+        val dialog = IconDialogBuilder(this).setView(box).create()
 
         val buttons = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -12881,7 +13391,7 @@ class MainActivity : AppCompatActivity() {
                         showRemoveTrackerConfirm(torrentIndex, name, contentText, cards)
                     }
                 }
-                TabIcons.apply(bin, "trash", 20, 0)
+                TabIcons.apply(bin, "trashred", 20, 0)
                 bin.setPadding((10 * density).toInt(), 0, (10 * density).toInt(), 0)
 
                 val titleRow = LinearLayout(this).apply {
@@ -13747,12 +14257,12 @@ class MainActivity : AppCompatActivity() {
         mergeRadio.isChecked = true
         box.addView(group)
 
-        AlertDialog.Builder(this)
+        IconDialogBuilder(this)
             .setTitle("Restore backup")
             .setView(box)
             .setPositiveButton("Restore") { _, _ ->
                 if (replaceRadio.isChecked) {
-                    AlertDialog.Builder(this)
+                    IconDialogBuilder(this)
                         .setTitle("Replace everything?")
                         .setMessage(
                             "All torrents currently in TorrentOr will be removed from " +
@@ -13802,7 +14312,7 @@ class MainActivity : AppCompatActivity() {
                     msg.append("Progress data restored: ${result.resumeFiles}\n")
                     msg.append("Settings groups: ${result.settingsFiles}")
 
-                    AlertDialog.Builder(this)
+                    IconDialogBuilder(this)
                         .setTitle("Restore complete")
                         .setMessage(msg.toString())
                         .setPositiveButton("OK", null)
@@ -13928,7 +14438,7 @@ class MainActivity : AppCompatActivity() {
                 type.label.startsWith("Torrent paused") -> "pause"
                 type.label.startsWith("Torrent resumed") -> "play"
                 type.label.startsWith("Seeding started") -> "upload"
-                type.label.startsWith("Low storage") -> "storage"
+                type.label.startsWith("Low storage") -> "lowstorage"
                 type.label.contains("error", ignoreCase = true) -> "trackers"
                 else -> null
             }
@@ -13956,14 +14466,11 @@ class MainActivity : AppCompatActivity() {
                 val options = NotificationSettings.INTERVAL_CHOICES_SECONDS
                     .map { "$it seconds" }.toTypedArray()
 
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Progress update frequency")
-                    .setItems(options) { _, which ->
-                        val sec = NotificationSettings.INTERVAL_CHOICES_SECONDS[which]
-                        NotificationSettings.setIntervalSeconds(this@MainActivity, sec)
-                        text = "Update every $sec s"
-                    }
-                    .show()
+                showChoiceDialog("Progress update frequency", "Notifications", options.map { Choice(it, null, "clock") }) { which ->
+                    val sec = NotificationSettings.INTERVAL_CHOICES_SECONDS[which]
+                    NotificationSettings.setIntervalSeconds(this@MainActivity, sec)
+                    text = "Update every $sec s"
+                }
             }
         }
 
@@ -14043,7 +14550,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
-                AlertDialog.Builder(this@MainActivity)
+                IconDialogBuilder(this@MainActivity)
                     .setTitle("Notify about (unchecked = off)")
                     .setMultiChoiceItems(iconNames, checked) { _, which, isChecked ->
                         NotificationSettings.setTorrentDisabled(
@@ -14377,16 +14884,29 @@ class MainActivity : AppCompatActivity() {
                 alpha = 1f
 
                 if (item.enabled) {
+                    // This menu is always dark, so the press colour is a light wash.
+                    background = withPressFeedback(null, 10f * d, true)
                     val rowRef = this
+                    var tapped = false
                     setOnClickListener {
                         val sub = item.sub
                         if (sub != null) {
                             // Second small menu right under this one.
                             showIconMenu(rowRef, sub, popup)
-                        } else {
-                            popup.dismiss()
-                            parent?.dismiss()
-                            item.action()
+                        } else if (!tapped) {
+                            tapped = true
+                            // Show the chosen row in the press colour for a
+                            // moment before the menu closes, so a quick tap
+                            // is still seen.
+                            rowRef.background = android.graphics.drawable.GradientDrawable().apply {
+                                setColor(Color.argb(110, 255, 255, 255))
+                                cornerRadius = 10f * d
+                            }
+                            rowRef.postDelayed({
+                                popup.dismiss()
+                                parent?.dismiss()
+                                item.action()
+                            }, 170)
                         }
                     }
                 }
@@ -14414,7 +14934,59 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        popup.showAsDropDown(anchor, 0, 0, android.view.Gravity.END)
+        // Where to put the menu so every row is on screen. A popup window
+        // does not scroll or move by itself, so a menu opened low on the
+        // screen used to run off the bottom and hide its last rows.
+        val margin = (8 * d).toInt()
+        val frame = android.graphics.Rect()
+        anchor.getWindowVisibleDisplayFrame(frame)
+
+        val popupWidth = (250 * d).toInt()
+        card.measure(
+            android.view.View.MeasureSpec.makeMeasureSpec(popupWidth, android.view.View.MeasureSpec.EXACTLY),
+            android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED)
+        )
+        val menuHeight = card.measuredHeight
+
+        val loc = IntArray(2)
+        anchor.getLocationOnScreen(loc)
+        val anchorTop = loc[1]
+        val anchorBottom = loc[1] + anchor.height
+        val availableHeight = frame.height() - 2 * margin
+
+        var x = loc[0] + anchor.width - popupWidth
+        if (x < margin) x = margin
+
+        if (menuHeight > availableHeight) {
+            // Taller than the screen: the menu scrolls inside its own window.
+            popup.contentView = ScrollView(this).apply { addView(card) }
+            popup.height = availableHeight
+            popup.showAtLocation(
+                anchor.rootView,
+                android.view.Gravity.TOP or android.view.Gravity.START,
+                x,
+                frame.top + margin
+            )
+        } else if (anchorBottom + menuHeight <= frame.bottom - margin) {
+            // Fits under the anchor, as before.
+            popup.showAsDropDown(anchor, 0, 0, android.view.Gravity.END)
+        } else if (anchorTop - menuHeight >= frame.top + margin) {
+            // No room below: open it above the anchor.
+            popup.showAtLocation(
+                anchor.rootView,
+                android.view.Gravity.TOP or android.view.Gravity.START,
+                x,
+                anchorTop - menuHeight
+            )
+        } else {
+            // No room either way: sit at the bottom of the screen.
+            popup.showAtLocation(
+                anchor.rootView,
+                android.view.Gravity.TOP or android.view.Gravity.START,
+                x,
+                frame.bottom - margin - menuHeight
+            )
+        }
     }
 
     // ---- Three-dot menu on the main screen header + Shutdown ----
@@ -14516,6 +15088,7 @@ class MainActivity : AppCompatActivity() {
                 UpdateChecker.check(this@MainActivity, true)
             }
         }
+        TabIcons.apply(updateRow, "refreshteal", 54, 18, true)
         card.addView(
             updateRow,
             LinearLayout.LayoutParams(
@@ -14529,7 +15102,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmShutdown() {
-        android.app.AlertDialog.Builder(this)
+        val shutdownDialog = android.app.AlertDialog.Builder(this)
             .setTitle("Shut down TorrentOr?")
             .setMessage(
                 "Your torrents are saved first. Downloads, seeding and the Web UI stop " +
@@ -14537,7 +15110,12 @@ class MainActivity : AppCompatActivity() {
             )
             .setPositiveButton("Shut down") { _, _ -> shutdownApp() }
             .setNegativeButton("Cancel", null)
-            .show()
+            .create()
+        shutdownDialog.setOnShowListener {
+            DialogIcons.decorate(shutdownDialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE))
+            DialogIcons.decorate(shutdownDialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE))
+        }
+        shutdownDialog.show()
     }
 
     // Saves every torrent's resume data, turns off the Web UI, stops the
@@ -14918,5 +15496,67 @@ class SwatchSpan(private val fill: Int, private val density: Float) : android.te
         p.color = Color.rgb(236, 239, 241)
         p.pathEffect = android.graphics.DashPathEffect(floatArrayOf(3.5f * density, 2.5f * density), 0f)
         canvas.drawRect(ol, ot, ol + side, ot + side, p)
+    }
+}
+
+// Icons for the buttons of the app's dialogs. Every dialog is made with
+// IconDialogBuilder; when it is shown, each button whose label is in the
+// table below gets a small coloured icon in front of its text. A label that
+// is not in the table is left exactly as it was.
+private object DialogIcons {
+    fun names(label: String): List<String> = when (label.trim().lowercase()) {
+        "cancel", "close", "later" -> listOf("selectnone")
+        "remove", "delete", "remove torrent only", "delete torrent only", "clear all" -> listOf("trashred")
+        "remove + files", "delete + files" -> listOf("trashred", "folder")
+        "ok", "done", "continue", "apply", "use this folder", "turn on" -> listOf("check")
+        "stream anyway" -> listOf("stream")
+        "add", "add all", "create" -> listOf("plus")
+        "new folder" -> listOf("folder")
+        "restore", "reset", "replace" -> listOf("refresh")
+        "rename" -> listOf("edit")
+        "save" -> listOf("save")
+        "shut down" -> listOf("poweroff")
+        "open settings" -> listOf("settings")
+        "favorites only" -> listOf("star")
+        else -> emptyList()
+    }
+
+    fun decorate(button: android.widget.Button?) {
+        if (button == null) return
+        val current = button.text ?: return
+        if (current is android.text.Spanned) return
+        val names = names(current.toString())
+        if (names.isEmpty()) return
+
+        val sb = android.text.SpannableStringBuilder()
+        for (name in names) {
+            val icon = TabIcons.inlineDrawable(button, name, 20) ?: continue
+            val start = sb.length
+            sb.append("\uFFFC")
+            sb.setSpan(
+                CenteredImageSpan(icon),
+                start,
+                start + 1,
+                android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            sb.append(" ")
+        }
+        if (sb.isEmpty()) return
+        sb.append(current)
+        button.text = sb
+    }
+}
+
+private class IconDialogBuilder(context: android.content.Context) :
+    AlertDialog.Builder(context) {
+
+    override fun create(): AlertDialog {
+        val dialog = super.create()
+        dialog.setOnShowListener {
+            DialogIcons.decorate(dialog.getButton(AlertDialog.BUTTON_POSITIVE))
+            DialogIcons.decorate(dialog.getButton(AlertDialog.BUTTON_NEGATIVE))
+            DialogIcons.decorate(dialog.getButton(AlertDialog.BUTTON_NEUTRAL))
+        }
+        return dialog
     }
 }

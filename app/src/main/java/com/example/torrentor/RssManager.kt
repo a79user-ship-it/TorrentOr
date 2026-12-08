@@ -154,11 +154,14 @@ object RssManager {
             .edit()
             .remove("auto_$feed")
             .remove("baseline_$feed")
+            .remove("filter_$feed")
+            .remove("regex_$feed")
             .commit()
 
         app.getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
             .edit()
             .remove("title_$feed")
+            .remove("custom_title_$feed")
             .remove("last_$feed")
             .remove("pv_$feed")
             .commit()
@@ -180,6 +183,12 @@ object RssManager {
 
     // The feed's own title when it has been read, otherwise the web address.
     fun feedTitle(context: Context, feed: String): String {
+        val custom = loadCustomTitle(context, feed)
+
+        if (custom.isNotBlank()) {
+            return custom
+        }
+
         val saved = context.applicationContext
             .getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
             .getString("title_$feed", "") ?: ""
@@ -199,6 +208,85 @@ object RssManager {
         return context.applicationContext
             .getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
             .getLong("last_$feed", 0L)
+    }
+
+    // ------------------------------------- name and filter chosen by the user
+
+    // A title typed on the Edit feed screen. Blank = use the feed's own title.
+    fun loadCustomTitle(context: Context, feed: String): String {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .getString("custom_title_$feed", "") ?: ""
+    }
+
+    fun saveCustomTitle(context: Context, feed: String, title: String) {
+        val editor = context.applicationContext
+            .getSharedPreferences(PREFS_SETTINGS, Context.MODE_PRIVATE)
+            .edit()
+
+        if (title.isBlank()) {
+            editor.remove("custom_title_$feed")
+        } else {
+            editor.putString("custom_title_$feed", title.trim())
+        }
+
+        editor.commit()
+    }
+
+    // Auto-download filter of a feed: keywords (all must be in the name) or,
+    // when "regex" is on, one regular expression. Blank = every item.
+    fun loadFilter(context: Context, feed: String): String {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_AUTO, Context.MODE_PRIVATE)
+            .getString("filter_$feed", "") ?: ""
+    }
+
+    fun loadFilterIsRegex(context: Context, feed: String): Boolean {
+        return context.applicationContext
+            .getSharedPreferences(PREFS_AUTO, Context.MODE_PRIVATE)
+            .getBoolean("regex_$feed", false)
+    }
+
+    fun saveFilter(context: Context, feed: String, filter: String, regex: Boolean) {
+        val editor = context.applicationContext
+            .getSharedPreferences(PREFS_AUTO, Context.MODE_PRIVATE)
+            .edit()
+
+        if (filter.isBlank()) {
+            editor.remove("filter_$feed")
+            editor.remove("regex_$feed")
+        } else {
+            editor.putString("filter_$feed", filter.trim())
+            editor.putBoolean("regex_$feed", regex)
+        }
+
+        editor.commit()
+    }
+
+    // True when the name passes the filter. A blank filter passes everything.
+    // Keywords: comma separated, case ignored, every one must be in the name.
+    // Regex: found anywhere in the name, case ignored; a pattern that is not
+    // valid matches nothing.
+    fun matchesFilter(name: String, filter: String, regex: Boolean): Boolean {
+        val text = filter.trim()
+
+        if (text.isEmpty()) {
+            return true
+        }
+
+        if (regex) {
+            return try {
+                Regex(text, RegexOption.IGNORE_CASE).containsMatchIn(name)
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        return text
+            .split(",")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .all { name.contains(it, ignoreCase = true) }
     }
 
     // ---------------------------------------------- items added by the user
@@ -271,6 +359,50 @@ object RssManager {
                 .putString("added_$feed", list.joinToString("\n"))
                 .commit()
         }
+    }
+
+    // The feed's web address was changed (Edit). Carries over what belongs to
+    // the user's choices - the auto-download setting and the list of items
+    // already added - and removes everything stored under the old address.
+    // The saved items, title and "already seen" list are not carried over:
+    // the first refresh of the new address reads them fresh, and with
+    // auto-download on that first read only sets the starting point, so
+    // nothing in the new address is downloaded automatically.
+    fun moveFeedData(context: Context, oldFeed: String, newFeed: String) {
+        val app = context.applicationContext
+        AppLog.init(app)
+
+        val wasAuto = isAutoDownload(app, oldFeed)
+
+        synchronized(seenLock) {
+            val oldAdded = loadAdded(app, oldFeed)
+
+            if (oldAdded.isNotEmpty()) {
+                val merged = loadAdded(app, newFeed)
+                merged.addAll(oldAdded)
+
+                var list = merged.toList()
+
+                if (list.size > MAX_SEEN) {
+                    list = list.takeLast(MAX_SEEN)
+                }
+
+                app.getSharedPreferences(PREFS_ADDED, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("added_$newFeed", list.joinToString("\n"))
+                    .commit()
+            }
+        }
+
+        if (wasAuto) {
+            setAutoDownload(app, newFeed, true)
+        }
+
+        saveCustomTitle(app, newFeed, loadCustomTitle(app, oldFeed))
+        saveFilter(app, newFeed, loadFilter(app, oldFeed), loadFilterIsRegex(app, oldFeed))
+
+        removeFeedData(app, oldFeed)
+        AppLog.info("RSS: feed address changed: $oldFeed -> $newFeed")
     }
 
     // ------------------------------------------------- auto-download setting
@@ -605,7 +737,19 @@ object RssManager {
         }
 
         val seen = synchronized(seenLock) { loadSeen(app, feed) }
-        val fresh = items.filter { !seen.contains(fingerprint(it.link)) }
+        val unseen = items.filter { !seen.contains(fingerprint(it.link)) }
+
+        // Only items that pass the feed's filter are downloaded. The others
+        // are marked as handled, so a later change of the filter does not
+        // suddenly download old items.
+        val filter = loadFilter(app, feed)
+        val regex = loadFilterIsRegex(app, feed)
+        val fresh = unseen.filter { matchesFilter(it.title, filter, regex) }
+        val skipped = unseen.filter { !matchesFilter(it.title, filter, regex) }
+
+        if (skipped.isNotEmpty()) {
+            markSeen(app, feed, skipped)
+        }
 
         if (fresh.isEmpty()) {
             return

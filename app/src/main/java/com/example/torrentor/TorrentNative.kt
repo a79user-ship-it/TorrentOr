@@ -2,6 +2,79 @@ package com.example.torrentor
 
 object TorrentNative {
 
+    private fun plural(n: Long, one: String, many: String): String {
+        return n.toString() + " " + (if (n == 1L) one else many)
+    }
+
+    // Same wording as the native duration text ("12 minutes 11 seconds").
+    private fun spelledDuration(seconds: Long): String {
+        if (seconds <= 0L) return "0 seconds"
+        val d = seconds / 86400
+        val h = (seconds % 86400) / 3600
+        val m = (seconds % 3600) / 60
+        val s = seconds % 60
+        return when {
+            d > 0 -> plural(d, "day", "days") + " " + plural(h, "hour", "hours") + " " +
+                plural(m, "minute", "minutes") + " " + plural(s, "second", "seconds")
+            h > 0 -> plural(h, "hour", "hours") + " " + plural(m, "minute", "minutes") + " " +
+                plural(s, "second", "seconds")
+            m > 0 -> plural(m, "minute", "minutes") + " " + plural(s, "second", "seconds")
+            else -> plural(s, "second", "seconds")
+        }
+    }
+
+    // The native text sometimes has no "Time to complete" line (the torrent
+    // counts as finished from the moment it was added) and then "Elapsed"
+    // keeps running for ever. The app's own record of when the torrent was
+    // added and when it finished is used instead: "Elapsed" stops at
+    // completion and "Time to complete" is added.
+    fun fixTimeLines(text: String, context: android.content.Context, torrentIndex: Int): String {
+        try {
+            val lines = text.split("\n").toMutableList()
+
+            fun firstTimeLine(): Int {
+                for (i in lines.indices) {
+                    val l = lines[i]
+                    if (l.startsWith("Elapsed: ") || l.startsWith("Time active: ") ||
+                        l.startsWith("Seeding time: ")) return i
+                }
+                return -1
+            }
+
+            // The engine already has the line: just move it to the top of
+            // the purple lines.
+            val existing = lines.indexOfFirst { it.startsWith("Time to complete: ") }
+            if (existing >= 0) {
+                val line = lines.removeAt(existing)
+                val at = firstTimeLine()
+                if (at < 0) return text
+                lines.add(at, line)
+                return lines.joinToString("\n")
+            }
+
+            val hash = getTorrentHash(torrentIndex)
+            val key = hash.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+            if (key.isBlank()) return text
+
+            val prefs = context.getSharedPreferences("torrent_dates", android.content.Context.MODE_PRIVATE)
+            val added = prefs.getLong("added_" + key, 0L)
+            val completed = prefs.getLong("completed_" + key, 0L)
+            if (added <= 0L || completed <= added) return text
+
+            val dur = spelledDuration((completed - added) / 1000L)
+
+            val elapsedAt = lines.indexOfFirst { it.startsWith("Elapsed: ") }
+            if (elapsedAt >= 0) lines[elapsedAt] = "Elapsed: " + dur
+
+            val at = firstTimeLine()
+            if (at < 0) return text
+            lines.add(at, "Time to complete: " + dur)
+            return lines.joinToString("\n")
+        } catch (_: Throwable) {
+            return text
+        }
+    }
+
     // The native time lines carry "Last Seen Complete: @<epoch seconds>";
     // show it as the device's local date and time ("Never" when 0).
     fun localiseLastSeen(text: String): String {

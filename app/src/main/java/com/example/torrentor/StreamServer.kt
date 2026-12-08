@@ -16,7 +16,7 @@ object StreamServer {
     private val token = UUID.randomUUID().toString().replace("-", "")
 
     @Synchronized
-    fun urlFor(torrentIndex: Int, fileIndex: Int, fileName: String): String? {
+    fun urlFor(torrentIndex: Int, fileIndex: Int, fileName: String, asText: Boolean = false): String? {
         if (server == null || server?.isClosed == true) {
             try {
                 server = ServerSocket(0, 20, InetAddress.getByName("127.0.0.1"))
@@ -36,7 +36,7 @@ object StreamServer {
             }
         }
         val port = server?.localPort ?: return null
-        val safe = java.net.URLEncoder.encode(fileName, "UTF-8").replace("+", "%20")
+        val safe = java.net.URLEncoder.encode((if (asText) "astext-" else "") + fileName, "UTF-8").replace("+", "%20")
         return "http://127.0.0.1:$port/s/$token/$torrentIndex/$fileIndex/$safe"
     }
 
@@ -69,7 +69,8 @@ object StreamServer {
                 return
             }
             sock.soTimeout = 0
-            StreamSupport.serve(t, f, range, output)
+            val asText = segs.getOrNull(5)?.startsWith("astext-") == true
+            StreamSupport.serve(t, f, range, output, asText)
         } catch (e: Exception) {
         } finally {
             try { sock.close() } catch (_: Exception) {}
