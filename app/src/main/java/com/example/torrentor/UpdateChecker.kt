@@ -52,7 +52,9 @@ object UpdateChecker {
         // Reuse a recent answer (from the startup check or an earlier tap) so
         // the pop-up appears instantly; otherwise show a short "Checking..."
         // message right away while GitHub is being asked.
-        val cached = cachedResult(prefs)
+        // A tap on "Check for updates" always asks GitHub fresh; only the
+        // automatic check may reuse a recent answer.
+        val cached = if (manual) null else cachedResult(prefs)
         if (manual && cached == null) {
             Toast.makeText(activity, "Checking for updates\u2026", Toast.LENGTH_SHORT).show()
         }
@@ -244,7 +246,12 @@ object UpdateChecker {
         }
     }
 
-    private fun pillButton(activity: Activity, label: String, onClick: () -> Unit): android.widget.TextView {
+    private fun pillButton(
+        activity: Activity,
+        label: String,
+        blackOutline: Boolean = false,
+        onClick: () -> Unit
+    ): android.widget.TextView {
         val radius = px(activity, 26).toFloat()
         val fill = android.graphics.drawable.GradientDrawable(
             android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
@@ -252,7 +259,10 @@ object UpdateChecker {
                 android.graphics.Color.parseColor("#A06CF0"),
                 android.graphics.Color.parseColor("#7C4DDB")
             )
-        ).apply { cornerRadius = radius }
+        ).apply {
+            cornerRadius = radius
+            if (blackOutline) setStroke(px(activity, 3), android.graphics.Color.BLACK)
+        }
         val mask = android.graphics.drawable.GradientDrawable().apply {
             setColor(android.graphics.Color.WHITE)
             cornerRadius = radius
@@ -325,7 +335,10 @@ object UpdateChecker {
                     android.graphics.Color.parseColor("#7C4DDB"),
                     android.graphics.Color.parseColor("#26A69A")
                 )
-            ).apply { cornerRadius = px(activity, 22).toFloat() }
+            ).apply {
+                cornerRadius = px(activity, 22).toFloat()
+                setStroke(px(activity, 3), android.graphics.Color.BLACK)
+            }
             setPadding(px(activity, 18), px(activity, 16), px(activity, 18), px(activity, 16))
         }
         hero.addView(
@@ -398,9 +411,49 @@ object UpdateChecker {
             setTextColor(AMBER)
             textSize = 15f
             gravity = android.view.Gravity.CENTER
-            setPadding(0, 0, 0, px(activity, 22))
+            setPadding(0, 0, 0, px(activity, 14))
         })
-        panel.addView(pillButton(activity, "OK") { dialog.dismiss() })
+        panel.addView(
+            dearMessage(
+                activity,
+                "Dear user, you are using the newest version ",
+                "v$installed",
+                " of TorrentOr. Thanks for using it."
+            ).apply { setPadding(px(activity, 6), 0, px(activity, 6), px(activity, 4)) },
+            android.widget.LinearLayout.LayoutParams(matchW, wrapH)
+        )
+        // A clear sentence that says where the release notes are.
+        panel.addView(
+            android.widget.TextView(activity).apply {
+                text = "Tap here for release notes"
+                setTextColor(android.graphics.Color.parseColor("#4FD1C5"))
+                textSize = 17f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
+                gravity = android.view.Gravity.CENTER
+                setPadding(px(activity, 6), px(activity, 12), px(activity, 6), px(activity, 12))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener {
+                    dialog.dismiss()
+                    showInstalledNotes(activity)
+                }
+            },
+            android.widget.LinearLayout.LayoutParams(matchW, wrapH).apply {
+                bottomMargin = px(activity, 8)
+            }
+        )
+        panel.addView(
+            outlinedButton(activity, "RELEASE NOTES", "files", android.graphics.Color.parseColor("#17456F"),
+                android.graphics.Color.parseColor("#4FD1C5")) {
+                dialog.dismiss()
+                showInstalledNotes(activity)
+            },
+            android.widget.LinearLayout.LayoutParams(matchW, px(activity, 52)).apply {
+                bottomMargin = px(activity, 12)
+            }
+        )
+        panel.addView(pillButton(activity, "OK", true) { dialog.dismiss() })
 
         dialog.setContentView(panel)
         dialog.window?.apply {
@@ -463,7 +516,8 @@ object UpdateChecker {
         activity: Activity,
         prefs: android.content.SharedPreferences,
         r: Result,
-        installed: String
+        installed: String,
+        mode: Int = 0   // 0 = update available, 1 = notes of the installed version, 2 = just updated
     ) {
         val version = r.tag.removePrefix("v").removePrefix("V")
         val dialog = android.app.Dialog(activity)
@@ -494,7 +548,10 @@ object UpdateChecker {
                     android.graphics.Color.parseColor("#7C4DDB"),
                     android.graphics.Color.parseColor("#26A69A")
                 )
-            ).apply { cornerRadius = px(activity, 22).toFloat() }
+            ).apply {
+                cornerRadius = px(activity, 22).toFloat()
+                setStroke(px(activity, 3), android.graphics.Color.BLACK)
+            }
             setPadding(px(activity, 18), px(activity, 16), px(activity, 18), px(activity, 16))
         }
         val heroTop = android.widget.LinearLayout(activity).apply {
@@ -514,13 +571,21 @@ object UpdateChecker {
             orientation = android.widget.LinearLayout.VERTICAL
         }
         heroText.addView(android.widget.TextView(activity).apply {
-            text = "What's new"
+            text = when (mode) {
+                1 -> "Release notes"
+                2 -> "Updated to v$version"
+                else -> "What's new"
+            }
             setTextColor(white)
             textSize = 24f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
         })
         heroText.addView(android.widget.TextView(activity).apply {
-            text = "TorrentOr v$version  •  you have v$installed"
+            text = when (mode) {
+                1 -> "TorrentOr v$version"
+                2 -> "Here's what changed in this version"
+                else -> "TorrentOr v$version  •  you have v$installed"
+            }
             setTextColor(android.graphics.Color.parseColor("#E8EEFF"))
             textSize = 13f
         })
@@ -550,6 +615,48 @@ object UpdateChecker {
         }
         if (sections.isNotEmpty()) hero.addView(chipRow)
         panel.addView(hero, android.widget.LinearLayout.LayoutParams(matchW, wrapH))
+
+        // Friendly message under the header (update-available box only).
+        if (mode == 0) {
+            val tagText = "v$version"
+            val msgText = "Dear user, TorrentOr has a new version $tagText. " +
+                "Please update it now for the best experience. Thanks for understanding."
+            val spanned = android.text.SpannableString(msgText)
+            val vs = msgText.indexOf(tagText)
+            if (vs >= 0) {
+                spanned.setSpan(
+                    android.text.style.ForegroundColorSpan(android.graphics.Color.parseColor("#4FD1C5")),
+                    vs, vs + tagText.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                spanned.setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    vs, vs + tagText.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            panel.addView(
+                android.widget.TextView(activity).apply {
+                    text = spanned
+                    setTextColor(white)
+                    textSize = 16f
+                    gravity = android.view.Gravity.CENTER
+                    setLineSpacing(0f, 1.1f)
+                    setPadding(px(activity, 6), px(activity, 14), px(activity, 6), px(activity, 4))
+                },
+                android.widget.LinearLayout.LayoutParams(matchW, wrapH)
+            )
+        }
+
+        if (mode == 1) {
+            panel.addView(
+                dearMessage(
+                    activity,
+                    "Dear user, these are the release notes of your installed version ",
+                    "v$version",
+                    ". Thanks for using TorrentOr."
+                ).apply { setPadding(px(activity, 6), px(activity, 14), px(activity, 6), px(activity, 4)) },
+                android.widget.LinearLayout.LayoutParams(matchW, wrapH)
+            )
+        }
 
         // ---- Big scrolling list of section cards ----
         val list = android.widget.LinearLayout(activity).apply {
@@ -656,45 +763,67 @@ object UpdateChecker {
         scroll.viewTreeObserver.addOnGlobalLayoutListener { updateScrollHint() }
         scroll.setOnScrollChangeListener { _, _, _, _, _ -> updateScrollHint() }
 
-        panel.addView(
-            pillButton(activity, "DOWNLOAD NOW") {
-                dialog.dismiss()
-                try {
-                    activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.url)))
-                } catch (_: Throwable) {
-                    Toast.makeText(activity, "Couldn't open the download page.", Toast.LENGTH_SHORT).show()
+        // "Later" and "Skip this version": big bold outlined buttons, one under
+        // the other with a gap, so they are easy to see and hard to mis-tap.
+        fun bigLink(label: String, icon: String, fill: Int, stroke: Int, onClick: () -> Unit) =
+            android.widget.TextView(activity).apply {
+                text = label
+                setTextColor(android.graphics.Color.WHITE)
+                textSize = 16f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                letterSpacing = 0.08f
+                gravity = android.view.Gravity.CENTER
+                setPadding(px(activity, 14), 0, px(activity, 14), 0)
+                isClickable = true
+                isFocusable = true
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(fill)
+                    setStroke(px(activity, 3), android.graphics.Color.BLACK)
+                    cornerRadius = px(activity, 26).toFloat()
                 }
+                setOnClickListener { onClick() }
+                TabIcons.apply(this, icon, 32, 12)
             }
-        )
+        if (mode == 0) {
+            panel.addView(
+                pillButton(activity, "DOWNLOAD NOW", true) {
+                    dialog.dismiss()
+                    try {
+                        activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.url)))
+                    } catch (_: Throwable) {
+                        Toast.makeText(activity, "Couldn't open the download page.", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            )
 
-        val row = android.widget.LinearLayout(activity).apply {
-            orientation = android.widget.LinearLayout.HORIZONTAL
-            setPadding(0, px(activity, 4), 0, 0)
+            panel.addView(
+                bigLink("LATER", "clock", android.graphics.Color.parseColor("#17456F"),
+                    android.graphics.Color.parseColor("#4FD1C5")) { dialog.dismiss() },
+                android.widget.LinearLayout.LayoutParams(matchW, px(activity, 52)).apply {
+                    topMargin = px(activity, 12)
+                }
+            )
+            panel.addView(
+                bigLink("SKIP THIS VERSION", "selectnone", android.graphics.Color.parseColor("#3A2A66"),
+                    android.graphics.Color.parseColor("#B794F6")) {
+                    prefs.edit().putString("skipped_version", r.tag).apply()
+                    dialog.dismiss()
+                },
+                android.widget.LinearLayout.LayoutParams(matchW, px(activity, 52)).apply {
+                    topMargin = px(activity, 12)
+                }
+            )
+        } else {
+            panel.addView(
+                bigLink("CLOSE", "selectnone", android.graphics.Color.parseColor("#17456F"),
+                    android.graphics.Color.parseColor("#4FD1C5")) { dialog.dismiss() },
+                android.widget.LinearLayout.LayoutParams(matchW, px(activity, 52)).apply {
+                    topMargin = px(activity, 12)
+                }
+            )
         }
-        fun smallLink(label: String, onClick: () -> Unit) = android.widget.TextView(activity).apply {
-            text = label
-            setTextColor(MUTED)
-            textSize = 12f
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
-            letterSpacing = 0.05f
-            gravity = android.view.Gravity.CENTER
-            setPadding(0, px(activity, 10), 0, px(activity, 8))
-            isClickable = true
-            setOnClickListener { onClick() }
-            layoutParams = android.widget.LinearLayout.LayoutParams(0, wrapH, 1f)
-            when (label) {
-                "SKIP THIS VERSION" -> TabIcons.apply(this, "selectnone", 16, 6)
-                "LATER" -> TabIcons.apply(this, "clock", 16, 6)
-            }
-        }
-        row.addView(smallLink("SKIP THIS VERSION") {
-            prefs.edit().putString("skipped_version", r.tag).apply()
-            dialog.dismiss()
-        })
-        row.addView(smallLink("LATER") { dialog.dismiss() })
-        panel.addView(row)
 
-        // Tall card: about 88% of the screen height, so the list is big.
+        // Tall card: about 96% of the screen height, so the list keeps plenty of room.
         dialog.setContentView(panel)
         dialog.window?.apply {
             setBackgroundDrawable(
@@ -703,7 +832,7 @@ object UpdateChecker {
             setDimAmount(0.65f)
             setLayout(
                 (activity.resources.displayMetrics.widthPixels * 0.94f).toInt(),
-                (activity.resources.displayMetrics.heightPixels * 0.88f).toInt()
+                (activity.resources.displayMetrics.heightPixels * 0.96f).toInt()
             )
         }
         dialog.show()
@@ -726,13 +855,144 @@ object UpdateChecker {
             .trim()
     }
 
+    // The release notes of the version that is INSTALLED (its tag is tried as
+    // "v6.68" and as "6.68"). Needs internet and a GitHub release for it.
+    private fun fetchInstalledNotes(installed: String): Result {
+        for (path in listOf("tags/v$installed", "tags/$installed")) {
+            val r = fetchRelease(path)
+            if (r.ok) return r
+        }
+        return Result(false, true, "", "", "")
+    }
+
+    // "Release notes" button: the notes of the installed version, any time.
+    fun showInstalledNotes(activity: Activity) {
+        val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val installed = installedVersion(activity.applicationContext)
+        Toast.makeText(activity, "Loading release notes\u2026", Toast.LENGTH_SHORT).show()
+        Thread {
+            val r = fetchInstalledNotes(installed)
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                if (!r.ok || parseSections(r.notes).isEmpty()) {
+                    Toast.makeText(
+                        activity,
+                        if (r.ok || r.notFound) "No release notes found for v$installed."
+                        else "Couldn't load the release notes. Check your internet connection.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    showDialog(activity, prefs, r, installed, 1)
+                }
+            }
+        }.start()
+    }
+
+    // Once, the first time the app is opened after being updated: show what
+    // changed in the version that is now installed. The very first run with
+    // this feature only remembers the version. If the phone is offline the
+    // box is tried again at the next start.
+    fun showIfJustUpdated(activity: Activity) {
+        val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val installed = installedVersion(activity.applicationContext)
+        val seen = prefs.getString("notes_seen_version", "") ?: ""
+        if (seen == installed) return
+        if (seen.isEmpty()) {
+            prefs.edit().putString("notes_seen_version", installed).apply()
+            return
+        }
+        Thread {
+            val r = fetchInstalledNotes(installed)
+            if (!r.ok && !r.notFound) return@Thread
+            prefs.edit().putString("notes_seen_version", installed).apply()
+            if (!r.ok || parseSections(r.notes).isEmpty()) return@Thread
+            activity.runOnUiThread {
+                if (activity.isFinishing || activity.isDestroyed) return@runOnUiThread
+                showDialog(activity, prefs, r, installed, 2)
+            }
+        }.start()
+    }
+
+    // For the Web UI's "Release notes" button: same notes, as JSON.
+    fun notesForWeb(ctx: Context): String {
+        val installed = installedVersion(ctx)
+        val r = fetchInstalledNotes(installed)
+        val o = JSONObject()
+        o.put("ok", r.ok)
+        o.put("installed", installed)
+        if (r.ok) {
+            val latest = versionNumbers(r.tag)
+            o.put("version", if (latest.isEmpty()) r.tag else latest.joinToString("."))
+            o.put("url", r.url)
+            val arr = org.json.JSONArray()
+            for (sec in parseSections(r.notes)) {
+                val so = JSONObject()
+                so.put("title", sec.title)
+                so.put("color", String.format("#%06X", 0xFFFFFF and sectionColor(sec.title)))
+                val items = org.json.JSONArray()
+                for (item in sec.items) items.put(item)
+                so.put("items", items)
+                arr.put(so)
+            }
+            o.put("sections", arr)
+        }
+        return o.toString()
+    }
+
+    // "Dear user" line with the version in bold teal.
+    private fun dearMessage(
+        activity: Activity, before: String, ver: String, after: String
+    ): android.widget.TextView {
+        val full = before + ver + after
+        val sp = android.text.SpannableString(full)
+        val vs = before.length
+        sp.setSpan(
+            android.text.style.ForegroundColorSpan(android.graphics.Color.parseColor("#4FD1C5")),
+            vs, vs + ver.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        sp.setSpan(
+            android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+            vs, vs + ver.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        )
+        return android.widget.TextView(activity).apply {
+            text = sp
+            setTextColor(android.graphics.Color.WHITE)
+            textSize = 16f
+            gravity = android.view.Gravity.CENTER
+            setLineSpacing(0f, 1.1f)
+        }
+    }
+
+    // A big bold outlined button (black outline), as in the update boxes.
+    private fun outlinedButton(
+        activity: Activity, label: String, icon: String, fill: Int, stroke: Int, onClick: () -> Unit
+    ): android.widget.TextView = android.widget.TextView(activity).apply {
+        text = label
+        setTextColor(android.graphics.Color.WHITE)
+        textSize = 16f
+        typeface = android.graphics.Typeface.DEFAULT_BOLD
+        letterSpacing = 0.08f
+        gravity = android.view.Gravity.CENTER
+        setPadding(px(activity, 14), 0, px(activity, 14), 0)
+        isClickable = true
+        isFocusable = true
+        background = android.graphics.drawable.GradientDrawable().apply {
+            setColor(fill)
+            setStroke(px(activity, 3), android.graphics.Color.BLACK)
+            cornerRadius = px(activity, 26).toFloat()
+        }
+        setOnClickListener { onClick() }
+        TabIcons.apply(this, icon, 32, 12)
+    }
+
     // For the Web UI's "Check for updates": the same GitHub answer, the same
     // "newer than installed" rule and the same release-note sections as the
     // app's dialog, returned as JSON. It only reports; nothing is installed.
     fun checkForWeb(ctx: Context): String {
         val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val installed = installedVersion(ctx)
-        val r = cachedResult(prefs) ?: fetchLatest().also { saveCache(prefs, it) }
+        // Pressed by hand, so always ask GitHub fresh (never the saved answer).
+        val r = fetchLatest().also { saveCache(prefs, it) }
         val o = JSONObject()
         o.put("ok", r.ok)
         o.put("notFound", r.notFound)
@@ -783,10 +1043,13 @@ object UpdateChecker {
             .apply()
     }
 
-    private fun fetchLatest(): Result {
+    private fun fetchLatest(): Result = fetchRelease("latest")
+
+    // One release by its API path: "latest", or "tags/v6.68" for a given tag.
+    private fun fetchRelease(apiPath: String): Result {
         val fail = Result(false, false, "", "", "")
         return try {
-            val conn = URL("https://api.github.com/repos/$REPO/releases/latest")
+            val conn = URL("https://api.github.com/repos/$REPO/releases/$apiPath")
                 .openConnection() as HttpURLConnection
             conn.connectTimeout = 6000
             conn.readTimeout = 6000

@@ -438,6 +438,9 @@ object WebUiServer {
                 method == "GET" && path == "/api/check_update" ->
                     handleCheckUpdate(context, output)
 
+                method == "GET" && path == "/api/release_notes" ->
+                    handleReleaseNotes(context, output)
+
                 method == "POST" && path == "/api/torrent_file_rename" ->
                     handleFileRename(String(bodyBytes, StandardCharsets.UTF_8), output)
 
@@ -2865,6 +2868,16 @@ object WebUiServer {
 
     // Feature: "Comment" tab - mirrors MainActivity's commentButton
     // exactly: "Torrent Comment\n\n" + getTorrentComment.
+    private fun handleReleaseNotes(context: Context, output: OutputStream) {
+        val json = try {
+            UpdateChecker.notesForWeb(context.applicationContext)
+        } catch (e: Throwable) {
+            "{\"ok\":false,\"installed\":\"\"}"
+        }
+
+        sendJson(output, json)
+    }
+
     private fun handleCheckUpdate(context: Context, output: OutputStream) {
         val json = try {
             UpdateChecker.checkForWeb(context.applicationContext)
@@ -9023,51 +9036,142 @@ function webBox(title, multiline, placeholder, hint, okLabel, onOk, actionFirst)
 }
 
 // ---- Check for updates (reports only; installing is done in the app) ----
-function showUpdateDialog(titleText, subText, bodyEl, buttons) {
+// Big stacked buttons with a black outline, like the app's update box.
+function showUpdateDialog(titleText, subText, bodyEl, buttons, hero) {
   const old = document.getElementById('webBoxOverlay');
   if (old) old.remove();
   const ov = document.createElement('div');
   ov.id = 'webBoxOverlay';
   ov.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.6);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
   const box = document.createElement('div');
-  box.style.cssText = 'background:#3E4147;border:2px solid var(--border-strong);padding:18px;width:100%;max-width:460px;max-height:88vh;display:flex;flex-direction:column;color:#fff;box-sizing:border-box;';
-  const h = document.createElement('div');
-  h.innerHTML = iconSvg('updatearrow') + escapeHtml(titleText);
-  h.style.cssText = 'font-weight:bold;font-size:20px;display:flex;align-items:center;gap:10px;';
-  box.appendChild(h);
-  if (subText) {
-    const sub = document.createElement('div');
-    sub.textContent = subText;
-    sub.style.cssText = 'font-size:13px;color:#C5CAD1;margin-top:4px;';
-    box.appendChild(sub);
+  box.style.cssText = 'background:#3E4147;border:2px solid #fff;padding:16px;width:100%;max-width:460px;max-height:92vh;display:flex;flex-direction:column;color:#fff;box-sizing:border-box;';
+  if (hero) {
+    const hd = document.createElement('div');
+    hd.style.cssText = 'background:linear-gradient(135deg,#7C4DDB,#26A69A);border:3px solid #000;border-radius:18px;padding:12px 16px;';
+    const ht = document.createElement('div');
+    ht.textContent = titleText;
+    ht.style.cssText = 'font-weight:bold;font-size:22px;color:#fff;';
+    hd.appendChild(ht);
+    if (subText) {
+      const sub = document.createElement('div');
+      sub.textContent = subText;
+      sub.style.cssText = 'font-size:13px;color:#E8EEFF;margin-top:3px;';
+      hd.appendChild(sub);
+    }
+    box.appendChild(hd);
+  } else {
+    const h = document.createElement('div');
+    h.innerHTML = iconSvg('updatearrow') + escapeHtml(titleText);
+    h.style.cssText = 'font-weight:bold;font-size:20px;display:flex;align-items:center;gap:10px;';
+    box.appendChild(h);
+    if (subText) {
+      const sub = document.createElement('div');
+      sub.textContent = subText;
+      sub.style.cssText = 'font-size:13px;color:#C5CAD1;margin-top:4px;';
+      box.appendChild(sub);
+    }
   }
   const body = document.createElement('div');
   body.style.cssText = 'margin-top:12px;overflow-y:auto;font-size:15px;min-height:1px;';
   if (bodyEl) body.appendChild(bodyEl);
   box.appendChild(body);
-  const row = document.createElement('div');
-  row.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;margin-top:14px;flex-wrap:wrap;';
+  const col = document.createElement('div');
+  col.style.cssText = 'display:flex;flex-direction:column;gap:14px;margin-top:16px;';
   buttons.forEach(function(b) {
     const btn = document.createElement('button');
-    if (b.secondary) btn.className = 'secondary';
-    btn.innerHTML = iconSvg(b.icon) + escapeHtml(b.label);
+    btn.type = 'button';
+    btn.style.cssText = 'display:flex;align-items:center;justify-content:center;gap:12px;width:100%;height:54px;margin:0;' +
+      'border-radius:27px;border:3px solid #000;color:#fff;font-weight:700;font-size:16px;letter-spacing:1.2px;cursor:pointer;' +
+      'background:' + (b.purple ? 'linear-gradient(90deg,#A06CF0,#7C4DDB)' : '#17456F') + ';';
+    btn.innerHTML = iconSvg(b.icon) + escapeHtml(String(b.label).toUpperCase());
+    const sv = btn.querySelector('svg');
+    if (sv) { sv.style.width = '30px'; sv.style.height = '30px'; sv.style.flex = 'none'; sv.style.margin = '0'; }
     btn.onclick = b.onClick;
-    row.appendChild(btn);
+    col.appendChild(btn);
   });
-  box.appendChild(row);
+  box.appendChild(col);
   ov.appendChild(box);
   document.body.appendChild(ov);
   return ov;
 }
 
+function dearNote(before, ver, after) {
+  const note = document.createElement('div');
+  note.style.cssText = 'text-align:center;font-size:16px;line-height:1.4;color:#fff;padding:2px 6px 12px;';
+  note.appendChild(document.createTextNode(before));
+  const vSpan = document.createElement('span');
+  vSpan.textContent = ver;
+  vSpan.style.cssText = 'font-weight:bold;color:#4FD1C5;';
+  note.appendChild(vSpan);
+  note.appendChild(document.createTextNode(after));
+  return note;
+}
+
+function buildNotesList(sections) {
+  const list = document.createElement('div');
+  if (!sections || !sections.length) {
+    const d = document.createElement('div');
+    d.style.cssText = 'color:#E8EAED;line-height:1.4;';
+    d.textContent = 'No release notes were published for this version.';
+    list.appendChild(d);
+  }
+  (sections || []).forEach(function(sec) {
+    const color = /^#[0-9A-Fa-f]{6}$/.test(sec.color) ? sec.color : '#B794F6';
+    const card = document.createElement('div');
+    card.style.cssText = 'background:#2C2E33;border-left:4px solid ' + color + ';padding:10px 12px;margin-bottom:8px;';
+    const t = document.createElement('div');
+    t.textContent = sec.title;
+    t.style.cssText = 'font-weight:bold;font-size:15px;margin-bottom:4px;color:' + color + ';';
+    card.appendChild(t);
+    (sec.items || []).forEach(function(item) {
+      const li = document.createElement('div');
+      li.textContent = '\u2022 ' + item;
+      li.style.cssText = 'font-size:14px;color:#E8EAED;line-height:1.4;margin-top:3px;';
+      card.appendChild(li);
+    });
+    list.appendChild(card);
+  });
+  return list;
+}
+
+async function openReleaseNotes() {
+  const closeBox = function() { const o = document.getElementById('webBoxOverlay'); if (o) o.remove(); };
+  const closeBtn = { label: 'Close', icon: 'selectnone', onClick: closeBox };
+  const wait = document.createElement('div');
+  wait.style.cssText = 'color:#C5CAD1;';
+  setBusyText(wait, 'Loading release notes...', true);
+  const ov = showUpdateDialog('Release notes', '', wait, [closeBtn], false);
+  let data = null;
+  try {
+    const res = await api('/api/release_notes');
+    data = await res.json();
+  } catch (e) {
+    data = { ok: false };
+  }
+  if (!document.body.contains(ov)) return;
+  if (!data || !data.ok || !(data.sections || []).length) {
+    const d = document.createElement('div');
+    d.style.cssText = 'color:#E8EAED;line-height:1.4;';
+    d.textContent = 'No release notes found for v' + ((data && data.installed) || '') + '. They need internet and a GitHub release for this version.';
+    showUpdateDialog('Release notes', '', d, [closeBtn], false);
+    return;
+  }
+  const notesList = buildNotesList(data.sections);
+  notesList.insertBefore(dearNote('Dear user, these are the release notes of your installed version ', 'v' + data.version, '. Thanks for using TorrentOr.'), notesList.firstChild);
+  showUpdateDialog('Release notes', 'TorrentOr v' + data.version, notesList, [closeBtn], true);
+}
+
 async function openUpdateCheck() {
-  const closeBtn = function(ovRef) {
-    return { label: 'Close', icon: 'selectnone', secondary: true, onClick: function() { const o = document.getElementById('webBoxOverlay'); if (o) o.remove(); } };
+  const closeBtn = function() {
+    return { label: 'Close', icon: 'selectnone', onClick: function() { const o = document.getElementById('webBoxOverlay'); if (o) o.remove(); } };
+  };
+  const okBtn = function() {
+    return { label: 'OK', icon: 'check', purple: true, onClick: function() { const o = document.getElementById('webBoxOverlay'); if (o) o.remove(); } };
   };
   const wait = document.createElement('div');
   wait.style.cssText = 'color:#C5CAD1;';
   setBusyText(wait, 'Checking for updates...', true);
-  const ov = showUpdateDialog('Check for updates', '', wait, [closeBtn()]);
+  const ov = showUpdateDialog('Check for updates', '', wait, [closeBtn()], false);
   let data = null;
   try {
     const res = await api('/api/check_update');
@@ -9085,11 +9189,19 @@ async function openUpdateCheck() {
   };
 
   if (!data || !data.ok) {
-    showUpdateDialog("Couldn't check", '', msg(data && data.notFound ? 'No releases are published yet.' : "Couldn't check for updates. Check the phone's internet connection."), [closeBtn()]);
+    showUpdateDialog("Couldn't check", '', msg(data && data.notFound ? 'No releases are published yet.' : "Couldn't check for updates. Check the phone's internet connection."), [closeBtn()], false);
     return;
   }
   if (!data.newer) {
-    showUpdateDialog("You're up to date", '', msg('Installed: v' + data.installed + '. This is the newest release.'), [closeBtn()]);
+    const upBody = document.createElement('div');
+    upBody.appendChild(dearNote('Dear user, you are using the newest version ', 'v' + data.installed, ' of TorrentOr. Thanks for using it.'));
+    upBody.appendChild(msg('Installed: v' + data.installed + '. This is the newest release.'));
+    const notesLink = document.createElement('div');
+    notesLink.textContent = 'Click here for release notes';
+    notesLink.style.cssText = 'text-align:center;font-size:17px;font-weight:bold;color:#4FD1C5;text-decoration:underline;cursor:pointer;padding:14px 6px 2px;';
+    notesLink.onclick = openReleaseNotes;
+    upBody.appendChild(notesLink);
+    showUpdateDialog("You're up to date", '', upBody, [{ label: 'Release notes', icon: 'files', onClick: openReleaseNotes }, okBtn()], false);
     return;
   }
 
@@ -9115,12 +9227,24 @@ async function openUpdateCheck() {
     list.appendChild(card);
   });
 
+  // Friendly message under the header, above the release notes.
+  const note = document.createElement('div');
+  note.style.cssText = 'text-align:center;font-size:16px;line-height:1.4;color:#fff;padding:2px 6px 12px;';
+  const vTag = 'v' + data.version;
+  note.appendChild(document.createTextNode('Dear user, TorrentOr has a new version '));
+  const vSpan = document.createElement('span');
+  vSpan.textContent = vTag;
+  vSpan.style.cssText = 'font-weight:bold;color:#4FD1C5;';
+  note.appendChild(vSpan);
+  note.appendChild(document.createTextNode('. Please update it now for the best experience. Thanks for understanding.'));
+  list.insertBefore(note, list.firstChild);
+
   const buttons = [];
   if (/^https:\/\/github\.com\//.test(data.url || '')) {
-    buttons.push({ label: 'Open release page', icon: 'webui', onClick: function() { window.open(data.url, '_blank', 'noopener'); } });
+    buttons.push({ label: 'Open release page', icon: 'download', purple: true, onClick: function() { window.open(data.url, '_blank', 'noopener'); } });
   }
   buttons.push(closeBtn());
-  showUpdateDialog("What's new", 'TorrentOr v' + data.version + '  \u2022  you have v' + data.installed, list, buttons);
+  showUpdateDialog("What's new", 'TorrentOr v' + data.version + '  \u2022  you have v' + data.installed, list, buttons, true);
 }
 
 document.getElementById('updateBtn').addEventListener('click', openUpdateCheck);

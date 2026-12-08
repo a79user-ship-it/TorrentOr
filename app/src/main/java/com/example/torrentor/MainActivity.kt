@@ -654,6 +654,9 @@ class MainActivity : AppCompatActivity() {
                 onPick(which)
             }, 180L)
         }
+        // A thin black line between the options, edge to edge.
+        dialog.listView.divider = android.graphics.drawable.ColorDrawable(Color.BLACK)
+        dialog.listView.dividerHeight = maxOf(1, (2 * density).toInt())
         dialog.show()
     }
 
@@ -771,6 +774,12 @@ class MainActivity : AppCompatActivity() {
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
             { UpdateChecker.check(this, fromUpdateNotification) },
             if (fromUpdateNotification) 800L else 4000L
+        )
+
+        // First start after an update: show what changed (once per version).
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+            { UpdateChecker.showIfJustUpdated(this) },
+            3000L
         )
 
         // HTTPS tracker certificates (must be ready before the session starts).
@@ -15178,20 +15187,88 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmShutdown() {
-        val shutdownDialog = android.app.AlertDialog.Builder(this)
-            .setTitle("Shut down TorrentOr?")
-            .setMessage(
-                "Your torrents are saved first. Downloads, seeding and the Web UI stop " +
-                        "until you open TorrentOr again."
-            )
-            .setPositiveButton("Shut down") { _, _ -> shutdownApp() }
-            .setNegativeButton("Cancel", null)
-            .create()
-        shutdownDialog.setOnShowListener {
-            DialogIcons.decorate(shutdownDialog.getButton(android.content.DialogInterface.BUTTON_POSITIVE))
-            DialogIcons.decorate(shutdownDialog.getButton(android.content.DialogInterface.BUTTON_NEGATIVE))
+        // Two big buttons, one under the other with a clear gap: Cancel on
+        // top, Shut down at the bottom, so a stray tap is hard to make.
+        val d = resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(6), dp(22), dp(18))
+            // Without this the padding clips the black line short of the edges.
+            clipToPadding = false
+            clipChildren = false
         }
-        shutdownDialog.show()
+        content.addView(TextView(this).apply {
+            text = "Your torrents are saved first. Downloads, seeding and the Web UI stop " +
+                    "until you open TorrentOr again."
+            textSize = 17f
+            setTextColor(Color.WHITE)
+        })
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Shut down TorrentOr?")
+            .setView(content)
+            .create()
+
+        fun bigButton(label: String, icon: String, fill: Int, stroke: Int, onClick: () -> Unit): TextView =
+            TextView(this).apply {
+                text = label.uppercase()
+                textSize = 19f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                letterSpacing = 0.08f
+                setTextColor(Color.WHITE)
+                gravity = android.view.Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(16), 0, dp(16), 0)
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(fill)
+                    setStroke(dp(2), stroke)
+                    cornerRadius = dp(14).toFloat()
+                }
+                setOnClickListener { onClick() }
+                TabIcons.apply(this, icon, 38, 14)
+            }
+
+        val shutDownBtn = bigButton(
+            "Shut down", "poweroff", Color.rgb(90, 29, 32), Color.rgb(255, 90, 95)
+        ) {
+            dialog.dismiss()
+            shutdownApp()
+        }
+        val cancelBtn = bigButton(
+            "Cancel", "selectnone", Color.rgb(13, 71, 161), Color.rgb(79, 209, 197)
+        ) {
+            dialog.dismiss()
+        }
+
+        // Cancel on top (where a quick tap lands first), Shut down below it
+        // with a wide gap.
+        content.addView(
+            cancelBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)).apply {
+                topMargin = dp(20)
+            }
+        )
+        // A clear line between the two buttons.
+        content.addView(
+            android.view.View(this).apply { setBackgroundColor(Color.BLACK) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                topMargin = dp(15)
+                // Reach both edges of the box (the content has 22 dp padding).
+                leftMargin = -dp(22)
+                rightMargin = -dp(22)
+            }
+        )
+        content.addView(
+            shutDownBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)).apply {
+                topMargin = dp(15)
+            }
+        )
+
+        dialog.show()
     }
 
     // Saves every torrent's resume data, turns off the Web UI, stops the
