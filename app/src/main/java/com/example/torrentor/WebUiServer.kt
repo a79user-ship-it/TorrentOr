@@ -429,6 +429,17 @@ object WebUiServer {
                 method == "GET" && path == "/api/storage_space" ->
                     handleStorageSpace(context, output)
 
+                // Port Forwarding Status screen (same text as the app's)
+                // and the file Rename / Delete of the long-press menu.
+                method == "GET" && path == "/api/port_forwarding" ->
+                    handlePortForwarding(output)
+
+                method == "POST" && path == "/api/torrent_file_rename" ->
+                    handleFileRename(String(bodyBytes, StandardCharsets.UTF_8), output)
+
+                method == "POST" && path == "/api/torrent_file_delete" ->
+                    handleFileDelete(String(bodyBytes, StandardCharsets.UTF_8), output)
+
                 method == "POST" && path == "/api/storage_threshold" ->
                     handleSetStorageThreshold(context, String(bodyBytes, StandardCharsets.UTF_8), output)
 
@@ -510,6 +521,9 @@ object WebUiServer {
 
                 method == "POST" && path == "/api/rss/add_feed" ->
                     handleRssAddFeed(context, String(bodyBytes, StandardCharsets.UTF_8), output)
+
+                method == "POST" && path == "/api/rss/save_feed" ->
+                    handleRssSaveFeed(context, String(bodyBytes, StandardCharsets.UTF_8), output)
 
                 method == "POST" && path == "/api/rss/remove_feed" ->
                     handleRssRemoveFeed(context, String(bodyBytes, StandardCharsets.UTF_8), output)
@@ -1613,6 +1627,9 @@ object WebUiServer {
             json.append("\"title\":").append(jsonString(RssManager.feedTitle(context, feed))).append(",")
             json.append("\"lastRefresh\":").append(RssManager.lastFeedRefreshMillis(context, feed)).append(",")
             json.append("\"autoDownload\":").append(RssManager.isAutoDownload(context, feed)).append(",")
+            json.append("\"customTitle\":").append(jsonString(RssManager.loadCustomTitle(context, feed))).append(",")
+            json.append("\"filter\":").append(jsonString(RssManager.loadFilter(context, feed))).append(",")
+            json.append("\"filterRegex\":").append(RssManager.loadFilterIsRegex(context, feed)).append(",")
             json.append("\"itemCount\":").append(items.size)
             json.append("}")
         }
@@ -1645,6 +1662,80 @@ object WebUiServer {
 
         RssManager.saveFeeds(context, feeds + url)
         sendJson(output, "{\"ok\":true}")
+    }
+
+    // The app's Add feed / Edit feed screen: "old" empty = add a new feed,
+    // otherwise edit that feed (its address may change). Same checks and
+    // the same saved fields as MainActivity.showEditFeedScreen.
+    private fun handleRssSaveFeed(context: Context, body: String, output: OutputStream) {
+        val old = (extractJsonStringField(body, "old") ?: "").trim()
+        val newUrl = (extractJsonStringField(body, "url") ?: "").trim()
+        val title = extractJsonStringField(body, "title") ?: ""
+        val filter = (extractJsonStringField(body, "filter") ?: "").trim()
+        val regex = extractJsonStringField(body, "regex") == "true"
+        val auto = extractJsonStringField(body, "auto") == "true"
+        val adding = old.isEmpty()
+
+        if (newUrl.isEmpty()) {
+            sendJson(output, "{\"ok\":false,\"error\":\"Enter a feed URL\"}")
+            return
+        }
+
+        val feeds = RssManager.loadFeeds(context)
+
+        if (newUrl != old && feeds.contains(newUrl)) {
+            sendJson(output, "{\"ok\":false,\"error\":\"Feed already added\"}")
+            return
+        }
+
+        if (!adding && !feeds.contains(old)) {
+            sendJson(output, "{\"ok\":false,\"error\":\"That feed no longer exists\"}")
+            return
+        }
+
+        if (regex && filter.isNotEmpty()) {
+            try {
+                Regex(filter)
+            } catch (_: Throwable) {
+                sendJson(output, "{\"ok\":false,\"error\":\"That regular expression is not valid\"}")
+                return
+            }
+        }
+
+        var target = newUrl
+
+        if (adding) {
+            RssManager.saveFeeds(context, feeds + newUrl)
+            RssManager.saveCustomTitle(context, newUrl, title)
+            RssManager.saveFilter(context, newUrl, filter, regex)
+            if (auto) RssManager.setAutoDownload(context, newUrl, true)
+            AppLog.info("RSS: feed added: $newUrl")
+        } else {
+            if (newUrl != old) {
+                RssManager.saveFeeds(context, feeds.map { if (it == old) newUrl else it })
+                RssManager.moveFeedData(context, old, newUrl)
+            }
+
+            RssManager.saveCustomTitle(context, target, title)
+            RssManager.saveFilter(context, target, filter, regex)
+
+            if (auto != RssManager.isAutoDownload(context, target)) {
+                RssManager.setAutoDownload(context, target, auto)
+            }
+        }
+
+        // a new address has no items yet: read it now
+        if (adding || newUrl != old) {
+            val appContext = context.applicationContext
+            Thread {
+                try {
+                    RssManager.refreshFeed(appContext, newUrl, true)
+                } catch (_: Throwable) {
+                }
+            }.start()
+        }
+
+        sendJson(output, "{\"ok\":true,\"adding\":$adding}")
     }
 
     private fun handleRssRemoveFeed(context: Context, body: String, output: OutputStream) {
@@ -2770,6 +2861,128 @@ object WebUiServer {
 
     // Feature: "Comment" tab - mirrors MainActivity's commentButton
     // exactly: "Torrent Comment\n\n" + getTorrentComment.
+    private fun handlePortForwarding(output: OutputStream) {
+        val text = try {
+            TorrentNative.getPortForwardingStatus()
+        } catch (e: Throwable) {
+            "Could not load port forwarding status"
+        }
+
+        sendJson(output, "{\"ok\":true,\"text\":${jsonString(text)}}")
+    }
+
+    // The downloaded file on the phone for one torrent file, found the
+    // same way handleFileServe does (save path + the file's own relative
+    // path from the torrent, never a path the browser supplies).
+    private fun resolveDownloadedFile(torrentIndex: Int, fileIndex: Int): File? {
+        val savePath = try {
+            TorrentNative.getTorrentSavePath(torrentIndex)
+        } catch (e: Throwable) {
+            ""
+        }
+
+        if (savePath.isBlank()) return null
+
+        val fileData = try {
+            TorrentNative.getTorrentFilesByIndex(torrentIndex)
+        } catch (e: Throwable) {
+            ""
+        }
+
+        for (line in fileData.split("\n")) {
+            if (line.isBlank()) continue
+
+            val parts = line.split("|", limit = 3)
+            if (parts.size < 3) continue
+
+            if (parts[0].toIntOrNull() == fileIndex) {
+                val file = File(savePath, parts[1])
+                val root = try { File(savePath).canonicalPath } catch (e: Exception) { return null }
+                val real = try { file.canonicalPath } catch (e: Exception) { return null }
+                if (!real.startsWith(root + File.separator)) return null
+                return file
+            }
+        }
+
+        return null
+    }
+
+    // Same checks as the app's own Rename file box.
+    private fun handleFileRename(body: String, output: OutputStream) {
+        val torrentIndex = extractJsonStringField(body, "index")?.toIntOrNull()
+        val fileIndex = extractJsonStringField(body, "file")?.toIntOrNull()
+        val newName = (extractJsonStringField(body, "name") ?: "").trim()
+
+        if (torrentIndex == null || fileIndex == null) {
+            sendJson(output, "{\"ok\":false,\"error\":\"bad request\"}", status = "400 Bad Request")
+            return
+        }
+
+        if (newName.isEmpty()) {
+            sendJson(output, "{\"ok\":false,\"error\":\"Name cannot be empty\"}")
+            return
+        }
+
+        if (newName.contains("/") || newName.contains("\\")) {
+            sendJson(output, "{\"ok\":false,\"error\":\"Name cannot contain / or \\\\\"}")
+            return
+        }
+
+        val file = resolveDownloadedFile(torrentIndex, fileIndex)
+
+        if (file == null || !file.exists() || !file.isFile) {
+            sendJson(output, "{\"ok\":false,\"error\":\"File not found on the phone (is it downloaded yet?)\"}")
+            return
+        }
+
+        val parent = file.parentFile
+
+        if (parent == null) {
+            sendJson(output, "{\"ok\":false,\"error\":\"Could not rename file\"}")
+            return
+        }
+
+        val newFile = File(parent, newName)
+
+        if (newFile.exists()) {
+            sendJson(output, "{\"ok\":false,\"error\":\"A file with that name already exists\"}")
+            return
+        }
+
+        val renamed = try { file.renameTo(newFile) } catch (e: Exception) { false }
+
+        if (renamed) {
+            sendJson(output, "{\"ok\":true}")
+        } else {
+            sendJson(output, "{\"ok\":false,\"error\":\"Could not rename file\"}")
+        }
+    }
+
+    private fun handleFileDelete(body: String, output: OutputStream) {
+        val torrentIndex = extractJsonStringField(body, "index")?.toIntOrNull()
+        val fileIndex = extractJsonStringField(body, "file")?.toIntOrNull()
+
+        if (torrentIndex == null || fileIndex == null) {
+            sendJson(output, "{\"ok\":false,\"error\":\"bad request\"}", status = "400 Bad Request")
+            return
+        }
+
+        val file = resolveDownloadedFile(torrentIndex, fileIndex)
+
+        if (file == null || !file.exists() || !file.isFile) {
+            sendJson(output, "{\"ok\":false,\"error\":\"File not found on the phone (is it downloaded yet?)\"}")
+            return
+        }
+
+        val deleted = try { file.delete() } catch (e: Exception) { false }
+
+        if (deleted) {
+            sendJson(output, "{\"ok\":true}")
+        } else {
+            sendJson(output, "{\"ok\":false,\"error\":\"Could not delete file\"}")
+        }
+    }
+
     private fun handleTorrentComment(torrentIndex: Int?, output: OutputStream) {
         if (torrentIndex == null) {
             sendJson(output, "{\"ok\":false,\"error\":\"missing index\"}", status = "400 Bad Request")
@@ -4330,6 +4543,7 @@ object WebUiServer {
     <button id="selectModeBtn" class="secondary">Select Torrents</button>
     <button id="globalStatsBtn" class="secondary">Global Statistics</button>
     <button id="storageBtn" class="secondary">Storage Space</button>
+    <button id="portFwdBtn" class="secondary">Port Forwarding Status</button>
     <button id="executionLogBtn" class="secondary">Execution Log</button>
     <button id="notificationsBtn" class="secondary">Notifications</button>
     <button id="backupBtn" class="secondary">Backup &amp; Restore</button>
@@ -4349,7 +4563,7 @@ object WebUiServer {
       <button class="secondary" onclick="closeSaveFolder()">Close</button>
     </div>
     <div class="meta">New torrents are saved here by default, unless a different folder is picked for that one torrent.</div>
-    <div class="meta" id="saveFolderCurrent">Loading...</div>
+    <div class="meta" id="saveFolderCurrent"><span class="metaSpin"></span>Loading...</div>
     <div class="actions">
       <button id="saveFolderApplyBtn">Change Default Folder</button>
     </div>
@@ -4393,11 +4607,50 @@ object WebUiServer {
       <button class="secondary" id="rssRefreshAllBtn" data-icon="refresh">Refresh All</button>
     </div>
     <div class="meta" id="rssStatus"></div>
-    <div class="row">
-      <input type="text" id="rssFeedUrlInput" placeholder="RSS feed URL">
+    <div class="actions">
       <button id="rssAddFeedBtn" data-icon="addfeed">Add Feed</button>
     </div>
     <div id="rssFeedList"></div>
+  </div>
+
+  <!-- One feed in its own window (like the app's feed screen) -->
+  <div class="overlayPanel" id="rssFeedPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name" id="rssFeedTitle"></div>
+      <button class="secondary" onclick="closeRssFeed()">Back</button>
+    </div>
+    <div class="meta" id="rssFeedUrl" style="word-break:break-all;"></div>
+    <div class="meta">Tip: press and hold an item to open it on the torrent website.</div>
+    <div class="meta" id="rssFeedStatus"></div>
+    <div class="actions">
+      <button class="secondary" id="rssFeedRefreshBtn" onclick="rssWindowRefresh()">Refresh</button>
+      <button class="secondary" id="rssFeedAddAllBtn" onclick="rssWindowAddAll()">Add all</button>
+      <button class="secondary" id="rssFeedAutoBtn" onclick="rssWindowToggleAuto()">Auto-download: Off</button>
+      <button class="danger" onclick="rssWindowRemove()">Remove Feed</button>
+    </div>
+    <div id="rssFeedItems"></div>
+  </div>
+
+  <!-- Add feed / Edit feed screen (same fields as the app) -->
+  <div class="overlayPanel" id="rssEditPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name" id="rssEditHeading">Add feed</div>
+      <button class="secondary" onclick="closeRssEdit()">Back</button>
+    </div>
+    <div class="meta" style="margin-top:8px;">Feed title (optional)</div>
+    <input type="text" id="rssEditTitle" placeholder="(feed title, optional)" style="width:100%;box-sizing:border-box;">
+    <div class="meta" style="margin-top:12px;">Feed URL</div>
+    <input type="text" id="rssEditUrl" placeholder="(feed url)  https://example.com/feed.xml" style="width:100%;box-sizing:border-box;">
+    <label class="meta" style="display:block;margin:14px 0;"><input type="checkbox" id="rssEditAuto"> Download torrents published in this feed automatically</label>
+    <div class="meta">Keywords</div>
+    <input type="text" id="rssEditFilter" placeholder="(keyword1, keyword2)" style="width:100%;box-sizing:border-box;">
+    <div class="meta" style="font-size:13px;">Items will only be added if the filter matches the torrent name. With several keywords, every one of them must be in the name.</div>
+    <label class="meta" style="display:block;margin:14px 0;"><input type="checkbox" id="rssEditRegex"> Use regular expressions</label>
+    <div class="meta" id="rssEditMsg" style="color:#FFB300;min-height:1px;"></div>
+    <div class="actions">
+      <button id="rssEditSaveBtn" onclick="rssEditSave()">Save</button>
+      <button class="secondary" onclick="closeRssEdit()">Back to feeds</button>
+    </div>
   </div>
 
   <!-- Feature: search/filter/sort the torrents already in TorrentOr -
@@ -4450,7 +4703,7 @@ object WebUiServer {
       <label class="meta"><input type="checkbox" id="logLevelError" checked> ERROR</label>
       <label class="meta"><input type="checkbox" id="logAutoScroll" checked> Auto-scroll</label>
     </div>
-    <pre id="executionLogText" style="white-space:pre-wrap;max-height:360px;overflow:auto;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>
+    <pre id="executionLogText" style="white-space:pre-wrap;max-height:360px;overflow:auto;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>
     <div class="actions">
       <button class="secondary" onclick="clearExecutionLog()">Clear Log</button>
       <button class="secondary" onclick="copyExecutionLog()">Copy Log</button>
@@ -4581,6 +4834,7 @@ object WebUiServer {
     <div id="selMoreMenu">
       <button class="secondary" data-icon="recheck" onclick="batchAction('recheck')">Force Recheck Selected</button>
       <button class="secondary" data-icon="reannounce" onclick="batchAction('reannounce')">Force Reannounce Selected</button>
+      <button class="secondary" data-icon="share" onclick="shareSelectedMagnets()">Share Magnet Link</button>
       <button class="secondary" id="selMoveBtn" data-icon="move">Move</button>
       <button class="danger" data-icon="trashred" onclick="batchRemove(false)">Remove Selected</button>
       <button class="danger" data-icon="trashred" onclick="batchRemove(true)">Remove Selected + Files</button>
@@ -4602,18 +4856,30 @@ object WebUiServer {
       <div class="name">Global Statistics</div>
       <button class="secondary" onclick="closeGlobalStats()">Close</button>
     </div>
-    <pre id="globalStatsText" style="white-space:pre-wrap;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>
+    <pre id="globalStatsText" style="white-space:pre-wrap;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>
   </div>
 
   <!-- Feature: "Storage Space" - same text, same red "below threshold"
        rule and same Low Space Warning Threshold setting as the app's own
        Storage Space screen, refreshed every 3 seconds while open. -->
+  <div class="overlayPanel" id="portFwdPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name">Port Forwarding Status</div>
+      <button class="secondary" onclick="closePortFwd()">Close</button>
+    </div>
+    <div id="portFwdInfo" style="white-space:pre-wrap;font-size:16px;padding:16px 0;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></div>
+    <div style="color:#4FD1C5;font-size:16px;padding-bottom:12px;"><img id="portFwdIcon" alt="" style="width:30px;height:30px;vertical-align:middle;margin-right:8px;">Auto-refresh: Every 1 second</div>
+    <div class="actions">
+      <button class="secondary" onclick="loadPortFwd()">Refresh</button>
+    </div>
+  </div>
+
   <div class="overlayPanel" id="storagePanel" style="display:none;">
     <div class="overlayHeader">
       <div class="name">Storage Space</div>
       <button class="secondary" onclick="closeStorage()">Close</button>
     </div>
-    <div id="storageInfo" style="white-space:pre-wrap;font-size:16px;padding:16px 0;">Loading...</div>
+    <div id="storageInfo" style="white-space:pre-wrap;font-size:16px;padding:16px 0;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></div>
     <div class="actions">
       <button class="secondary" onclick="loadStorage()">Refresh</button>
     </div>
@@ -4632,10 +4898,10 @@ object WebUiServer {
        card. Only one torrent's files are shown here at a time. -->
   <div class="overlayPanel" id="filesPanel" style="display:none;"></div>
 
-  <div class="status" id="statusLine">Loading...</div>
+  <div class="status" id="statusLine"><span class="metaSpin"></span>Loading...</div>
 
 <script>
-const ICONS = {"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
+const ICONS = {"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
 const SAVEFOLDER_IMG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAYAAACOEfKtAAAn20lEQVR42t2deZxlVXXvv2vvc+69NVfP3UwyNiBEBcSJICo+4xBjotK+6EuiRsyLiYk+0eRFE0TzjEaCxocTfhLiHCFOQWOMKKCBoAKCSCMN3c3Qc3V1zXWHc/Ze74+9z3BvV4NJXt7nk1efT1HVt+4995611/BbvzUg/Fu+LlXDGcgF6xCAmwBu5D/f17PizymUe1AuE/8f92aXqrngBk34//3rUk24VM3P+nR5zGeoCtdi2CKueOhxV88cz+jk6UY4SYWjvGdCHU0DDQAPGAjHqeE1RlDvEGNR78F51AgiAkj8HIoiCIqKoKrhcVVAUASDBw9qJFxTPcYLIuFtw/spKhaDoqq1O1UwBu/De/ckYR5hj2Zs6y7Obt3/+lU7y/u+Ri0X4RHRRxPPo2vUNWoRcYB73NVTpzU3rH0V8IJsntPy2fZItjiLn5vBLy3iej3wHpG67AkSkerfEv/hNUgt/FPR8h4lPhHQ4mI1KZR/1r7rhhd41IeLGtH4/iCqiCiq4bMoBpOm2NERzPgakvFVtIYn2yd+We/2juvyfQf+dtcWeaCUQU15fnYNjC/c9MHdx42detSl4nll75G9rflb/oGlu2+lt/eh3C/PefI83p9EaUjtdwb+LdVbSu3tVUFMFJqu/DGF6n1QUB+vqbXr+Erg5XW0en55sj48JgI2wY5OSrrphHTo8U9n9NwX0Dhm3ZLzXN39yX2X7b3stIOPJkQ5oh+4TPKTPrewJV07+uHuQ7vXTn3q/bp4x3czuh1Dc0RoNEVMA2wSb15ARePvUt50+Ram9m4DN14XrPqB1x32mmjmg4LW6pqq0ZFQGD/ggwrWBaoefI66DHpdpbestIb8yFnPSVf/6iWSbFr3UGfv4sV7f3vsW4VMHluA8Yknfq7ze8na5l/OfOnTTH3qgz1cZmVkHGwjCKzUOotiCsvUICgjfQIyJpqj0m/ghaClXw59Gqo/k6vuu3bpAjwa/Gm4mDpQ1eAYvUipqYWxI7geujjtpTni1/z62xsjz36J6021f2Pvbw9/diVNlJXM9nGfXH5lunHoswc+dnk2/5WPi6zaYLAN1DsVCRqnmCICSNQKEBuuWQq4eBcZ0KKoSZWarmyyxe+FrI9oQPoowvT1xzQKTMLjPjrKQmMVfB4+Wt4VXZhxEy9/ixl/6etNb//Si/f/3ujXuVRNHe6YPmx3Ef6YK/efbCaHrpr+wqfc/Fc+LrJmk8FYUE8hvD7zFKlMthBMeaq1myi+y7vxlTBLVaj5LfXxocKkdVA9i9ceQXi6wuEVjthoOGwrpfsp78uGl9pUZXK9nbv2cp3/1pcx60Y+vfq9jxzDO9E6zKkEeAaCiMrq9e9rP/DwyMznr3Ayuc6gEs3PVL5OpEQeIYBGYaknmIkPAlKn4MJJ48PvPtf4nJofctJnSqoBgBQC78MidVegikYtIgIorZ/FYZqpVeCJYVyMBJcThSgGJAn3q6iMrzZzn//TLN99YFW6/pj3IqKcUR2bKbVvi7hVV0yf4Ty/NHvNBxzqLCYJnyCcjg5YjxgLxoIxGr/B2Pi4AWOLx1WMQYxRLZ8nijGoMWiQXiFUp9RATSXowvm7KopqzYep1yiXeFg6IODo4woTrjBSoXkShQliRIt/Jw3Fdezc373fKVy05n1Tp7JFXKGFSU2QPl21+lW9PQeTztbv9WRozNZOvQ90GSu4PMfNLkLuoglr3enXwF+fH6yipwh4D9bC+KiaNEVdhOClXYiW11MfgXYRrnQAsggl6C3An9cVrHvwMemP4PFbxIQn+wwZmqD3kxtcb990Q1avfSVwaSGzIMB34rgMFC5s3/kd6C4LzTGJ+KwSHh6xgpudYWhslLO2PFdOeMYZJBNj4Z6jeZgQ31BVTEQRAuHxWkDotdvs/P5W7vjKjSzNHMSsmgxC9C4GpEFMiQTT0hXgS6FYhVDrf5cqxymyq/K6OiBcCVpY+lgrGAtL09K+69vaes6W5wOXFjJLIjzXsffsWpN32Nzb/kNIGqYvUGghPPDThzjzv5wnz//QJXRPOp6HDsDiQtAVT+Xvi3uuZwu2LgsNEPKkl72MMy/5dbn+d97D/d+6Ve36tfhcwfRpRHVFdbUIXrvpehAqDqluutTvJWqy1mBSHagXN1M/vKRl8h0/EHfels1j79m1ZkFkGlVJuBYDONc4+nhd9hP+4COepCm1CwvqVQz4QzNy+gvP58KvfIgbfgo/vqJLNk3/SZbYr2YuVoJbMv1PFQn++vizHsdTrr0Sed1bZds138Ru2IB3vQDKMbVj6cM4WoMpWsmwEF6fuUZAXQ/Z5aHUjzsCBK1FbQmJZ9JADz7sfNtP0Dj6eGCaLZiEe26UeMMb804mfmk2F5PaflCqaK8nI+smOePKP+Frt6Hbr+mKNCy2OYBsAnCV6vBEjVVBpaYK2qdDD97SY2aPlWd8/HIyzdl57TfUrD8qOALx0cOZQElENSlDrwyAZ9GaNvUdany+rSToPQN+vsqgBvNxY9Glg95lmbXN5iYAHo8kBSkmhgntdtFeGzH1qKsiRvDzs7phy8tlx9Batn+1i2laFUE0gwIViQI2uvlSy7yoCxooRUAfQHOtYcPCTq/f+7zl3I98QDAqO79wHTA0oNKmSNEGkoC6ufsBgF33l7b25hbGx5FGU4LPNSEVJaaiUksEfYjS2murdtv44eaqw9gYhSZZDt4p1lY2FsxC8Dm9U0/mwW3AIjAWQDuqiDWKelEFcZFrokyhItcScKa6wjCqHMs5SJrC0sOOH15jOfuKv+TJv/qLyKE5MpOgqvgiJ9N+ayxBjwjOKxpxvY/43Id3iixP+CxZL+Pg3fey+6s3sHhgSmViMroCGwONaHET5WmIDXlzlqNK6zABOjBa4Kv+rJ+CGJpxRtwM4D2amxIjq3MFOxI+olcpgqhWDlqlDKoR5dShjoBNlYWdTm/9tJETnvkC0uMqhOIqZFdA5oD4ip++CsTegfNRqXz1nMLCvULzqXD0K3ex94//UBa+dztMrA7gXZKoqSXeKvPq4HK1MKZ+AVoDztRk1k/sCeTaa+doD8g9ZA68Kl4F50XUEwjSiL8EwRRov34kBeiXFTFaQyDfp7r1U0uRNIwMay1+ljClJP0UXEGrFuC7gDNlfFDUF6ob0PwJ6xh981ViDlyE2/4gMjIen1+n3w5PHdWvIEDn60xSDXuUibZHuw7NgMwJmSrOo86r9U6cc+rns8B4ONXyk0SuoQ/TFPDImtodRh3xPqA1U6eitVDbiiVVT3n9wktojQdU7f83BJZ1OBHbTIMnfWCKxe5Rai98g3DfGwQ/rKW7VUM/Hgw+WAfS71KAPi9o4YFcM9hpOJLcQw70eiAimucY9bj5DmMjXi44p8WqVtJ3BnWtG4QZYkQCL1+5TNVB+qqW1xY0WUyXa25ACl5BI/bTepBWjyDMtb3ccOccc4esmImW+iSFvQfxE09EJlZDty2kwxqE12e/JZeudfutC9AI6lUP599Uo6v2ol0PXTB5T0VUjMvIZttccGaTv/n9Yzh+Q9rHT/wHf8kKbMGjfnk8jxzo8brLt3P97YdI1o6KT1XptKAxAu39qr4lGKd9JC/aF+tZyQd6H11dn9FXL7EW9Z1cdB7l4KLQUNzCsq6ZzORv33IiQ8NNdh7IEPG1Sk51sUFwIUeSSbSRlalUKUOa1IU3mJLJQDZX+5ocbXH1JSfz5FffLPsfbMPYmDA2DrMLSraMaY6h6qLfUQXbjytF8CsWlUqGqs6CRHEbI87Nky4sc+oaz+S5BmkZ2gdFLnzaeroTTR6ayWg0pMiY+6iFOn2qj84lRwQ+YL3Ukws5Aqcuj0qxFo/tamesWdXklf/taK6/5SDpZIofEpw7R3bf9gMO7d2HTKyPl0wjRVYFkwKn+8MEWNB4fdrjVIyKP3SQ8395C6971ytoHauyv3MCU5nVpRxZyOBPHnSBII9v5CIL4hG8ajwbjRSq9BElUgpHyqpmnbYboGZL7FiwV1KP8FrPfKUGYzVymNHaDuSMPOVUnvCMU1EgMY6Ri/8a257i3o9+jBv+4q9gdFW8H1uSrFLEqpU00JX/KVTGYwy4mVnO/cULufjLH+XmKbjh1oxDi6Iuz1EfnmlFAg7T4hBiCl0AtVIStciqVOBEKcuOxesHyWXVkMgF+Vav876mpLGyGagflUj9KR7EqKhUKMP7LLBkMQCIyRgaXccTL/5jTp7rsO3jnxGzaoMGbCwxAusgKzpQF+7zm16995hGwgV//Ea+PQtfu7WrqU1oGUVTQV2BjQNwVxczAUTVV6xRyDv7Cec+8y2JZq0V1URVVAbZexEtQXN8TpVySUyZKdLmiJqtoEarQ1WFVKg+XkBTvbkut9zUZM3TLya55su4LAuEavhAWrravFS1mgBzpG4vIoLv9mRkwxoOHr2JH25DLZbEgsuQUlNKglcpheZVcCWwEB8FAgg+YDlTUUel7UqQhqgXdaio77NqREVLzfLxhb6Pc1FKjdJK7mVSoX3Vgb5ytoZEvSEwNbUGHV4N09OQpLVKf1l4PDwKY4kUmanctii9POeBBcdSG8QreS8IQV2MCl7FF0Gizsj7gkQW1VwRiuepqENnuoIrnKav0cMxUoy34ieoFdW8ak0Xtc/v9QFc0VIT66RMH+6p1/htZLACXlZ3YFncwmI4hKqAL6UJ+4qV6AsifZyUesQYsoVF5g4t4GUtmgdXgCP8rtoXtCl8WFFbKhKSHDyiGrQK74QtJ6hsHIY8Knzh1hKB6TZct13JYytGMEVRrRX+wsmgEjxbcFWmclGqhS+srLTo/lBUMBLK1SVHG/23Rfz0AejOQTIUBWgGmOvqyOsa6Ktmkqogrssd8ulZZALxGWosaBZrQMUZegUXzU+lFCAu3IlXQXzgVWfb8JzjVD73YmGgjtLnjl/xd8o1W5XxISXzUtWJYjlaQ7CIDUxBM9QMFDTjYxJLCaqipdQN4gbL1QbIgOndkC9DOlJjvKVKdx67uUirnCXLpHPwEKwBl6ngJWhfSI9LdkM0mJ+6qIEeKYQaGJugEa6jTAYZS7cnasoPpWVO3moKk8ZBWyExZUW0hIFSNhSpkegTRSQcajhHDBItQAnUJVqosSjqQouIRk1QDGKjTz30EBKj9GH+QfvLwUlNZvUIXYskOe39B0hPA3qKpoR82FfFfKn9Tq3kiw8mqzHPFqPQ8drpIIZEE1HMYFdHLMplPQ89Vd/VGGoDLNWyx0YFI6q+SEsiDhogLQQVclATGXFRUaQQI9JoQgO068A5fA+Y2dHPcg+mc1q50uSI3RIhOqmiku/bTyuJJmnizyCYkqzRPEQJjZBFfRSmI/Si+Gg/mQ8avAJf3If9nIfMQ26rgCVRDi5qndHg6yJuLaSDaKC6irw1VrQK2qEI65oOkW+7DX/gPppnvxQdasKig4WHQ8G771P6yvsdQYA1H9jnmNTvPyC2qGlLzb8VmpijIWhE83LxOXkskGggur0oZB7vHpsn0MxB14u2CkpdYrk0IHChasAqexDj5xdBAj3sK23x9f5CB+mw+p13Suu6V7F2pMPDd17D0G9dQ94pBJiu0EpSVXcB2FuvUOgAgaAmIE1jJZ+aCmaqwf9pHoXnRMlENStNWsq/Z4UgPT4PvKHPHPRy8dljtyJ7r5A5NFdwirjY1pp7fBZ+4nwgipyigZsE71VdHkoHZgzTGiMZGiNpjpE0RknSUZJkQhqjqbitN3P2E+G2e36NczZsp/3x38C2Z6A3GzRQB7Sv6ueQI5hwzCs06L2qCjYhOziF9sC7gBOkjLIq5NFX+5Djal4GkcDKuQhgfPiJ87j8Z2ChXGC9NTPiVTBWYtwQxAWvV/i1ivJxqG1iWmNIe16Wd9yEPngbTD8A7RnQLECS1hrYeCrc8y1O/M0mduxHfPofz+flz/4uW790MYl0cUhF9hZtrxWgjL/cXhNgvVoWmiWDo0gSyWdm6C0uITIUbkoFsoAHKTy8augM8zGl874iN70vqXbJHOTmsC7Bw5gZ55A8PldEtY6MJQZep31ErTQnYWm/LH/3o7D1S6wbn+ZJPzfO5vMm2XjUEM0h6HUN+/ds56Gdt3PPVJdzztvAFEvaW3+vfOZbz+Llz/w2O7YvkYw1xfmi1mOln+WOH3PTOXpYLlwiMpHQg2gMbn6OfGEeMSP4rlMEMREH1oJIVDml8Ovqg1llmUe8IurQbkbes33c32GdGoDLPNrJ6HXBxc4pa4WiZUIKjQzwG0lHpPujz6M3/wXnntnhVR9+Ime/8EmMbszxLANdDJ4Ug2U1KZvoLKe0meJg3qWXq44ctVU++U/P5pUXfp9HHj5AMmJxmkeAWWOLVqqJlJCkRMZRjtbi28u4uRmwm/A9RWysSUsZRFAfGyVKWsyTdx0+d4ynXjweq55u4hgxK5PLWjOHYckZtRmpBadGxAiLPcjUkjZszHw8aCLGQPfrl7D60Jd584efzpNfs5apZI/emW8Vt9wjUbSBoSlIIl6tqqTitNUwWNJgqYlhrt3TiRMfkKu+fi6vfu4t7D8wix026r0FI1Hv9QhA2leW3Zc1GgvdLtnUQXRt7NDwgcEu/GGhcmWLn1dc5mjg+PqbhmTzRkOeayRIlGYi5LnWvUoJ+I1Aljve++vruPQVPpQmgw9kesHz3D+bZmrJa5IaPBaDo/v3b2Dz2lt5y/d/gYXNs1w3ezdDkjCSJDTFamoUJ0KG0xRIDJoAXRfgjxD4SWMbcqi9rKsev0M+9LWn8IbnfZ/puUUxQ5aS9inIyyPSWf38byzK5mTTU5j1oT+SNKajvkKX6kG8D0Sn86FLtp1L1vNsnGiG6nmtMSDLtJboF01TWrq0yVHL6vHwAu8UYxMOzrXpLvUQZ1HxiG1I75tv5eT13+c111/ALSOP0N7bY7I1Qlu85D2lYYTUGGklSkKiVj1JbHRKrGLUIPjoSryqTdm+2Na1Z++RP/vaWbz1xbexsNhF0sLxakh7DwsddoBy1/56Qz69D29C0dr7qseRAvP5mAZlKrjA3DgPL3r3Aa793hxYS7ur9LLwfVgr88BJ5rnS6ynLHY+xCTfeNcf5b9nO7EKGkKNmhPzOTzPZ/QbP/eJTuMEcYO805NJktg0L3tIbb9KdaEm7lTCXJcxnVjrNhriRprjhlCUsC2pYxLLgDfMqzPbApS32k+kjx+2lMWnwWXGT/X3/h/OBXmt/6weP7uDeUC51VR926Tt9BV1CU6LiHSTWkKVWt/yv3XLVG3tc/KJ1dHv5Yf3ielg9JJh37pThVsp1Nx/kFe/aSTsdIh0z6tUiMztFf/QJzrn6DO5Zl7F4EB1vpCjI8JqEznTOw9+aY/+3Z5jb2qZzMHzAkbUN1p2ecvJzx+S0F01iEqN4j3MOMNIcTXRhwckdH57jpvfP0J3qIWmO+lRj2y+4lXJhqSV7g2HZGNVDU6IuaKC1Va3BqESOLGC88FNFfGA9kmaKmRzW1//5Lpk61OGPfu1Yur38sCmRwYJq7pWhVsqnv7GbV79nOzo2QdpqqGYO0xqT7K6/Y+MzOiy+YC1TexcZTVNpj1rtzOXs+Oge9nx6P+2dDbAbYXQzNIdBUp2ZmpddN+9k+7cPcdyLVwdW3Yna8ZZ4B3d9YVZuec8hpn+8DKaD2BzVYZW+uHAkHzjILhXUh0nEz0wFqgeLZlpl4wVNH4MKqniJbtbHd0tTGuvGePtH93FwNuOKN55Iljmcr8iEqkstXHKomfLBz+3gzR/Yjl27GtNsBN7AJujyFOy5keE/PIY9PY/1Cd3xBrPXTcm+yx6g9+AorH865ozTVcaOFuyIgkXVYVKLv+sajn7qvWTDVrttlcZIQ3Z/b4EfvGsfu67vAouYRjt0gjAURztEVKPk/Eom7AfMqa8rLIX5Keh2EGkIuQMb+XFHCci81yIqR5BILBQZUZvS2DTOBz4zpYdme/LXbz8NY7xmeeipKYSHQKuZcOnHfsq7PrKTZOMaJW2WHbpCIvn++0hXTdF50llkC0I62uLQn+5g/srdsPZczNnnQ+tYsCNo0lCxaWjTdV7VZPileVafO0KPEdn/4Bz3vG8H93+2A3mKSfehzqEuVTVNwSSBshZbT+VWEKBZwY4KbGITdHEWXZwF3Yj4vGiyKSl8wYfCWlGJc8XPWFC0iaqmNI+a4JNfOajTh34kX/izJ8hwy9DuOEQEa4Q0tbzxvXdy5Wd2kR61Bt9oIWIigI0FogPb4DhhaXwY21QW33Mf7U/sR05+Cax/JppMIkkTbCpiU8WkYAxGDJotAsssLHa5+f07ufdP95IvrEdOvwg59D38vgdUkglRn0rsBI4FltjtPeAD62SCFs310le1Jcyodpbwc4dCiTSMf4g4LbvJVVXLsZCQ9IvmTgTFGMGYMBfhxNI8ZhVfu3FOn/fff8DBmYyhVkojNYgRXvXWf+HKTz4UhGdb8fQNRsLBe+dgaT+6uoFf1aJ93RTtT+xBNr8U1j9PSVcj6TDSmiQZ24hprRaxaTUkZEeRk57Jj989z91va5NPvAD7tDepbHwuvrMQRhzSNYxu3ICY4XpXsRbci1+JzvKFZiqoFC2atVm3rIPMTsFqAmFQH3osVNd5KdK3QLN72l0PuSNpKEZVRKw6LI2jJuTmH0/zrNf+C9d96BzWrmqy5S238o83HaJx7AbNbVPE2kjHQ6/tQJ3YllPyjtBM8YtC94ptsO4ZsP4CFTssJC2ktQZZ2kHvR9+AtSeRnPAiVB2CiBhUjnmhyPhmJEnQ5gZIxgTv1WRT4nWE089exc+/djWf+M057DD4Ah5oJY7DOhMM/f0f/RHZgM/Qub2YteByH7gGB4JHVaUsa3mPeIeqJ+s5Tl4HE0OGHXt7stRRrCBqDaoNmpvW6D27p+Vpv3kLIw1h566M5nEb1EmKtRZjbSjh2lw2n9Rkcclx//6OSGMMP5/RveZh/MMpcu6FYFpCMo5tNske+CLcdzUv+MW13PGjr3EgnSQ57tmoawMipjmhuvZJgo/pVzKqsrxLxHXwTPCG953OLVMPl8W1QJVqvfF7JQ5mpQnEQldDaPYzu2KzVuDhQolNo7+LGEe9GqPaa+f65OOFu65Yx22Xb+KDrxmnN9Wms5zTbSu9DnTbRhiZ4MDssO7cm8DYBN22Je+JZB3odlV7+5flTb80yR1XnsLdHz+NZ51q0fHTkLuU/H13wrHnQeMoNY1V2GyK7LtvZ8Ps1Xzis8/lE9c9jWMeb9Cph+MwtgstCyZBbEMlaUAyqmZoEmbvJu943vSup7L6POW+ny7UU9q+jhzvH7W5aGCeq6wvGJjZXbLL1halsLJwrWVRicCkHLOqwXAzNIafcWzKkx+fkA6n8SPFxh0/hOiooBrNwkgojBusqHTnlXNPDi3JzUbKsZM5NI9Fjr0YWdwD65+KHVol+Z7v4Lb+Fb/0yxt4x/9+GRyzk++7A8zNeUgaaNYGl4e2VrGIbamkTcQtSPf2D8KOz/A/3/ccnvy2Eb7t97L4gBBNrNKzssi0chSuVVB80YlSVaWMhfk9mCLzyL2UVypaEsplCKF7tdvO8ECv63nCiS1++LGTjqDwUu/F1YHyNy5HO92MRjOl23FhImHVE1RWPwXjpiW/7S+Y5Hb+5KoLuPDicR7gdl1s9zC+KbOHQFKDUY+aBpgEfIZb2C1+9w/h/i9zykkzvO3rz2P1C9Fvzj4iS5qy9wdtwKHeFKVRLcnpFckER0lha9khXVNJk+AX9iPdLEIKHxUvMs1l30sl4EZiMRgaaYjEjz4pXUee/aWwMBRvMUAz8aAGaYyJ33sz/idX8ZwLx3jbR34F2byPm9o/0iYNGo0h2rNeGzosuu0z9B78JtixwEq7WRqNWc7cbHnJ5afxtNc+nW0T+/j69CEYHdGHvrMgC/e2kYYHTVVE+nrOVwwiffN7hVIUAcV7xaSi7Wl8dx50CHWZUnahaa25O4wkmFS4+/4l7ntwgTUTKc75/kl+ZYV2y/qsVfW4ajiA+SXHHffNI62UbNunGN7/Fd78/qfxrEs28hN/L0tLHR1NhmgjLOeexmjKX17/dKbv67H/wWWW53skaYN1R53AUaePMnp6i33JPN9Y3qZzh6DnhpjzhnuvmoW8Cy2tRl+LqamBINJXFy4GzaXa/iA1DVTtzIlfPojICZB1ygS64PkgBC31imkYvX+3kye85m5G0x7eO6Qox6nWWlw8A+s34pywr+pbXjHGsJwJHR1H2tsYW/h73n/Ti0if0uPvF37CqEm1aYeYj9eWyJ3NH79Hh49PZRNNEsbwWBbJ9cduHweWu9LNRJUGSx1or0rZ+cVZmb7uENLogk8hiVlItVjlCGxMieu0NrhMfwdO1ob5AzByMr6Xi0nSULX0WrSNBT+oYVAlGRrWXs/IoV4nBoxYh/RQa6zo38KhKOqkmgcWRXyY0rRg0ha6BF5TbpCHaTgYzkZ0ual0XJgUFcBG/KhLMKW5Zr5H5sFjyFXwWDxD2vbKUge6Ey3237HAtkt2ISyHU7ONUnjl3KnqkVs7ylrS4LPEihhV9Zn6uYeE8fPBOdVYfA4y9yEca+xiwqiSkKRDkDarvrySdSgyxdhOIHHSCZWyqTH0jUhp1Kqoz2DVaSzuPY8vvvDbPO+bT8I/MZXl2VxtKhjxJFIV04I+JoROE8i9J/eGroNuDlmS0l2TsP/Gednx+p24/XNI2kZlOGQvhAxGpFwldIQgkhR0livn0rRcnRMjgG1Ifv8XSTa8EkwzzHSIFGyCRrAZ2wWobfOwVUnfDOx1EY+KCppobPqj5NhRKRsjJY4jxfKlOfkVZPfOcf0Lf8jPf/NsJk5rip/PtJFabLw/07LkuZJn4aPmCrlaMiNkTUs+bFjY25V9H9jFgQ/th+V5JF0ODIxphuK6seVmEghkiT9yFKaoO9VSwDDHrzkizUl03w1kP/gD5MTfE0mHwoS8FhSordpvywneyFJoMXodetGKmQ6JI0tlRljN1YUHYg9vSOnycBjG4M1q5PTfonuv5ZZfuYdzrtvMyPFNWVrI1aahitb5aRcZQsxkA2+FzAtZR7V9sCfL27vM3rjA7D/Mkj+4AHZJJekBQ4gdAhsFGJZTxKbDMhPxKwnQq0miHbtqZjWk8Iqx4BORxirVhz4qOvUddOxJYEfqneL9/Y+ywuqmcsVVvRKn/XPTMjhETrUOgcJHZ6jmyFhCe2ePO166nZ/76mk0NzXFLznUwh2/dj/Z7h6No5tIK8yWu8VcsqkMf6gHdIEekvZUvUFlBGwrCNCksb0jib2z0UcbCz4wo/1kgtKVpInYFFw3rh8wxRhoCOfiFNNAmutVOztg6e6iICKHTSv8K4dg/q3DNApIksryttX8+GU/ZfMXH09jY4Pu/i75vJLPzJDP5FqraIVwmvh4XkZVW2Fc1DRVTANMKpgGiI2vi77bNoWkBYalSoBnlM03U6QtaI4bXdyHlM01QerShxEtYtahfrUIgTiQcrxKH2VSo6K7+yWjfXMeesQNEdVfpUj0NUddVyWdk/ZW5b4tW3ncV5+AE4tb9CA9FZPHKUwRsKpYkAYqSchMTIpIWpmsJFqblA+soM+UkQ1COgRtDgCwFU24J36ixbmHZHQi04mjEmYf9CTN2q2ZYmsEKlZE8zD5KHkxDRI7KmsrMFSPoDpVfi0DShu6GsqG0jgVIoowOP0kVRkwRyQNQmwsSedu4aFX38fEazfhlwMQVhqCpNGKLCI29IKLRSSR4nHiY3EEv4IBIuB6MHGMldR0dWl2Z5xY14TL4l3s+qeHOfOiR9h01omy4wZfjCZK3Oqj5cBkAmoJexRSVLWYtpCqo0EGFt+VO5eK8c2+1KhafKfx5MOvUjXqFK38cbGJgjoRXCj/mQxMirqOStqWzj9P0fmXBZBO0DDbAkkRkwpiNQjOVAHC2Djyb6jFMq2vosBlnk1nW014iH++ZjcAl6EJiMadWT09U78jm59/ot76YS07r8ubM/G+406VouGzz2Tre5bisoWqXalmo4e1FFXzsIV26mEpXh/NVmgfJgefhYM1DdS1FekI9OIKp5FaRE200rSUcmNRfbNckcmIr4/RitqGmlN+AYXvcvtvZcWSthBEro2vXWpfLZtOeB1Hn2vY/QNoTVT7ruLpBIBvRFZcXyYDJEvfSPpAwfmwuCOPEjeqKcNibFGVMC3jFJOBb0gQZCPAHXWIWMUkqCRRwGlthZWpFk1otd8lNAC7WAN2QTs7c8jR5xo2nYgutf+m8H8V0XVtXGX058O3IFwvF/5BgncuRth60/PAKGH921bVq3DSEkwk7qKSRMJjCeVYffG7pMHUSl+UVOZVXAMjSIJKGgKCKV7XEMyQYIeCtqXjSDKBpJOQjgvJCGKHwQ4H1to2pRBkcK79BIEMLuTxXnCZs8/5g8Qk3MDlwzdzqRquDWvwzOAeJH9w35vlcad15fzfNzq/P/Itrn+bGtW6uGr9ZlV1LrcTFEvLCiFrbQ+M1Jd9hZJRv8KZauy+fK4E4C31RWhGw3caTXUIkmFIRoNAzbBgWoJplAeqUQvL9SJaG+QLzY0B6hhBF/Z5e/7vSrL5zEzmDvwPENg6uHwM4DLxXIThQ5t+oou9N5rn/3ZinvIbXuf3Vcu7ig2Q3mkx2hkb0Wt7l2rTglKfztOq8l7GFb/CarzaLr/BUSTqyxLre3hMEKSxAfCbBEz0dyYpggQVy1nbZEmtDlv2J8c2orl9JOe+yjd/+fcTWepekl2+4U4u8rbQvoFFKsDWy5RLNdF3J7cl5709M2dd+DxxVvz9380hN5K0pLpBaphO+yyg1t0utR2B/YdQp/xUa5t8IyVUrvnsE5qUoai+sag+YywiA65Y6qPmhzFA1NxTARC6C9BZ9I3n/K4M/dd3pLqYv3v57c33cqkmfOTRNljSv8myeWn7tUy0PqQ77xzJv/auzO+6C0mahsZwLdE2tdZWK7W1wXGJl9ba6GWwgaR+81Lla7WIHleplI5e6hWJw5aQ1Sa9B3ZpHb5fS8quKO9D1bG7BHnXJ8f+HEO/8o7Unnpuz8933jL/1qErj7SI9jG3+KaX7HuCHLXhCnpcqPfegLv9b9U/ckcmnRlVFRMKrTZinWI9Eyuyt7X50p9hjbX2rx5RPfLzdLAUO7jBt845FiRTXAOqTjGojKyR9ISzktbTtkjzSc/GN7gp2zP31vk/mvzhv36L74AQAexl+hIzyu9Kj5/X+fkWB+9Hpx5AF/ZCdyFiMakmw0UOAyVSXxtaDFmXE+qm2C/Ut6muwtza7ywGdtWq92VQUK3WDNawZ20Xg2CSBIbGSVYdhdlwMnbTSZiJ0bZJ+V6+kH/80O+kX/r37ZGmtlv1nWhhmo13zJ2io+PPIuHJ4tkMrEUZtgZT+Gxqa8LExE12Wq0nLZSr2CwktTEvqclJfZTrgCKKVt6tRvgUk8fV4uDayhfpN4DQlJywZAwHPNyP4/scmvvnqbdMPlCa+DuRx9qv/7PsF37s1eiPv7TBcat/9ms96tcpcMr9cP+R/7zi3045Be6//7EfAxjbpOy4Xrn9quxI/6OFR9O6f5sA629QwR//H/t/QOD/xf984N91P/8XtEblP6/0hH8vb/l/APa7o9ndIRsJAAAAAElFTkSuQmCC';
 function pictureIcon(src) {
   return '<img class="ico" src="' + src + '" alt="" style="width:22px;height:22px;vertical-align:-6px;">';
@@ -4659,6 +4925,7 @@ function setBtnLabel(btn, iconName, label) {
     selectModeBtn: ['select', 'Select Torrents'],
     globalStatsBtn: ['statistics', 'Global Statistics'],
     storageBtn: ['storage', 'Storage Space'],
+    portFwdBtn: ['portfwd', 'Port Forwarding Status'],
     executionLogBtn: ['log', 'Execution Log'],
     notificationsBtn: ['comment', 'Notifications'],
     backupBtn: ['save', 'Backup & Restore'],
@@ -4784,8 +5051,28 @@ window.addEventListener('popstate', function() {
   // instead of letting the browser navigate away from the page.
   panelHistoryPushed = false;
 
-  if (document.getElementById('uploadPanel').style.display === 'block') {
+  const uploadWasOpen = document.getElementById('uploadPanel').style.display === 'block';
+
+  if (uploadWasOpen) {
     cancelUpload();
+  }
+
+  // Inside one RSS feed (or its Add / Edit feed screen): Back goes one step
+  // back to the feed list, like the app, instead of leaving RSS altogether.
+  // The next Back then closes the list. If the file-selection panel was
+  // open on top, that one only closes the panel and stays in the feed.
+  const rssFeedWin = document.getElementById('rssFeedPanel');
+  const rssEditWin = document.getElementById('rssEditPanel');
+  const rssEditShown = rssEditWin && rssEditWin.style.display === 'block';
+  const rssFeedShown = rssFeedWin && rssFeedWin.style.display === 'block';
+
+  if (rssEditShown || rssFeedShown) {
+    if (!uploadWasOpen) {
+      if (rssEditShown) closeRssEdit(); else closeRssFeed();
+    }
+    panelHistoryPushed = true;
+    try { history.pushState({ webuiPanel: true }, ''); } catch (e) {}
+    return;
   }
 
   // Selection mode: Back leaves it (same as the Cancel button).
@@ -5843,6 +6130,7 @@ async function batchRemove(deleteFiles) {
 function closeAllFeaturePanels() {
   closeGlobalStats();
   closeStorage();
+  closePortFwd();
   closeExecutionLog();
   closeOnlineSearch();
   closeNotifications();
@@ -5919,6 +6207,43 @@ async function loadGlobalStatistics() {
 // the Free Space figure and the warning line in red (#FF5252, same red as
 // the app) whenever free space is below the Low Space Warning Threshold.
 // Refreshed every 3 seconds while open, same as the app.
+let portFwdOpen = false;
+let portFwdTimer = null;
+
+document.getElementById('portFwdBtn').addEventListener('click', function() {
+  if (portFwdOpen) closePortFwd(); else openPortFwd();
+});
+
+function openPortFwd() {
+  closeAllFeaturePanels();
+  portFwdOpen = true;
+  document.getElementById('portFwdPanel').style.display = 'block';
+  document.getElementById('portFwdIcon').src = AUTO_REFRESH_ICON;
+  loadPortFwd();
+  if (portFwdTimer) clearInterval(portFwdTimer);
+  portFwdTimer = setInterval(function() { loadPortFwd(true); }, 1000);
+}
+
+function closePortFwd() {
+  portFwdOpen = false;
+  if (portFwdTimer) { clearInterval(portFwdTimer); portFwdTimer = null; }
+  document.getElementById('portFwdPanel').style.display = 'none';
+}
+
+async function loadPortFwd(silent) {
+  const el = document.getElementById('portFwdInfo');
+  if (!el) return;
+  if (!silent) el.innerHTML = '<span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div>';
+  try {
+    const res = await api('/api/port_forwarding');
+    const data = await res.json();
+    if (!portFwdOpen) return;
+    el.textContent = (data.ok ? data.text : 'Could not load port forwarding status') || 'Could not load port forwarding status';
+  } catch (e) {
+    el.textContent = 'Could not load port forwarding status';
+  }
+}
+
 let storageOpen = false;
 let storageTimer = null;
 let storageThresholdLoaded = false;
@@ -6265,7 +6590,7 @@ function renderNotificationSettings() {
     if (l.indexOf('torrent paused') === 0) return 'pause';
     if (l.indexOf('torrent resumed') === 0) return 'play';
     if (l.indexOf('seeding started') === 0) return 'upload';
-    if (l.indexOf('low storage') === 0) return 'storage';
+    if (l.indexOf('low storage') === 0) return 'lowstorage';
     if (l.indexOf('error') >= 0) return 'trackers';
     return null;
   }
@@ -6642,7 +6967,7 @@ async function osProviderTest(i) {
   if (!p) return;
   osTesting = true;
   const btn = document.getElementById('osTestBtn' + i);
-  if (btn) { btn.disabled = true; btn.textContent = 'Testing...'; }
+  if (btn) { btn.disabled = true; btn.innerHTML = '<span class="metaSpin"></span>Testing...'; }
   try {
     const res = await api('/api/online_search_provider_test', {
       method: 'POST',
@@ -6674,7 +6999,7 @@ async function runOnlineSearch(queryOverride) {
   onlineSearchResults = [];
   onlineSearchVersion = -1;
   onlineSearchJobId = null;
-  statusEl.textContent = 'Searching...';
+  setBusyText(statusEl, 'Searching...', true);
   renderOnlineSearchResults();
 
   try {
@@ -6720,7 +7045,7 @@ async function pollOnlineSearch() {
     let text = onlineSearchResults.length + ' result(s) - ' + finished + '/' + d.total + ' providers done';
     if (failed.length) text += ' - failed: ' + failed.join(', ');
     if (d.total === 0) text = 'No providers are enabled. Use Providers above.';
-    statusEl.textContent = (d.done ? 'Done: ' : 'Searching: ') + text;
+    if (d.done) statusEl.textContent = 'Done: ' + text; else setBusyText(statusEl, 'Searching: ' + text, true);
 
     if (d.done) osStopPolling();
   } catch (e) {
@@ -7100,7 +7425,9 @@ document.getElementById('folderPickerCancelBtn').addEventListener('click', close
 // anything done here shows up in the app too and vice versa.
 let rssOpen = false;
 let rssFeeds = [];
-let rssOpenItemsFeed = null;
+let rssWindowFeed = null;   // feed URL shown in its own window
+let rssEditFeed = null;     // null = Add feed screen, else the feed being edited
+let rssSuppressClickUntil = 0;
 let rssItemsByFeed = {};
 
 const RSS_INTERVAL_OPTIONS = [0, 5, 15, 30, 60, 180, 360, 720, 1440];
@@ -7129,7 +7456,10 @@ function openRss() {
 
 function closeRss() {
   rssOpen = false;
+  rssWindowFeed = null;
   document.getElementById('rssPanel').style.display = 'none';
+  document.getElementById('rssFeedPanel').style.display = 'none';
+  document.getElementById('rssEditPanel').style.display = 'none';
 }
 
 document.getElementById('rssIntervalSelect').addEventListener('change', async function(e) {
@@ -7143,7 +7473,7 @@ document.getElementById('rssIntervalSelect').addEventListener('change', async fu
 });
 
 document.getElementById('rssRefreshAllBtn').addEventListener('click', async function() {
-  document.getElementById('rssStatus').textContent = 'Refreshing...';
+  setBusyText(document.getElementById('rssStatus'), 'Refreshing...');
   try {
     const res = await api('/api/rss/refresh', {
       method: 'POST',
@@ -7160,25 +7490,7 @@ document.getElementById('rssRefreshAllBtn').addEventListener('click', async func
   loadRssFeeds();
 });
 
-document.getElementById('rssAddFeedBtn').addEventListener('click', async function() {
-  const input = document.getElementById('rssFeedUrlInput');
-  const url = input.value.trim();
-  if (!url) return;
-
-  try {
-    const res = await api('/api/rss/add_feed', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ url: url })
-    });
-    const data = await res.json();
-    if (!data.ok) { alert('Could not add feed: ' + (data.error || 'unknown error')); return; }
-    input.value = '';
-    loadRssFeeds();
-  } catch (e) {
-    alert('Could not add feed');
-  }
-});
+document.getElementById('rssAddFeedBtn').addEventListener('click', function() { openRssEdit(null); });
 
 async function loadRssFeeds() {
   if (!rssOpen) return;
@@ -7189,101 +7501,227 @@ async function loadRssFeeds() {
 
     rssFeeds = data.feeds || [];
     document.getElementById('rssIntervalSelect').value = String(data.intervalMinutes);
-    document.getElementById('rssStatus').textContent = data.refreshing
-      ? 'Refreshing...'
-      : (rssFeeds.length === 0 ? 'No feeds yet' : '');
+    if (data.refreshing) setBusyText(document.getElementById('rssStatus'), 'Refreshing...');
+    else document.getElementById('rssStatus').textContent = (rssFeeds.length === 0 ? 'No feeds yet' : '');
 
     renderRssFeeds();
   } catch (e) {}
+}
+
+function rssFeedByUrl(url) {
+  for (let k = 0; k < rssFeeds.length; k++) {
+    if (rssFeeds[k].feed === url) return k;
+  }
+  return -1;
 }
 
 function renderRssFeeds() {
   const container = document.getElementById('rssFeedList');
 
   container.innerHTML = rssFeeds.map(function(f, i) {
-    const last = f.lastRefresh ? new Date(f.lastRefresh).toLocaleString() : 'never';
-    const itemsBlock = (rssOpenItemsFeed === f.feed) ? renderRssItems(i) : '';
+    const last = f.lastRefresh ? new Date(f.lastRefresh).toLocaleString() : 'not refreshed yet';
 
-    return '<div class="card">' +
+    // A tap anywhere on the card opens the feed; press and hold gives the
+    // small menu. The buttons keep their own taps.
+    return '<div class="card rssCard" data-rss-index="' + i + '" style="cursor:pointer;">' +
       '<div class="name">' + escapeHtml(f.title) + '</div>' +
-      '<div class="meta">' + f.itemCount + ' item(s) &middot; last refreshed ' + escapeHtml(last) + '</div>' +
+      '<div class="meta" style="word-break:break-all;">' + escapeHtml(f.feed) + '</div>' +
+      '<div class="meta">' + f.itemCount + ' item(s) &bull; Auto-download: ' + (f.autoDownload ? 'On' : 'Off') +
+        ' &bull; updated ' + escapeHtml(last) + '</div>' +
       '<div class="actions">' +
-        '<button class="secondary" onclick="rssRefreshFeed(' + i + ')">Refresh</button>' +
-        '<button class="secondary" onclick="rssToggleItems(' + i + ')">' + (rssOpenItemsFeed === f.feed ? 'Hide Items' : 'View Items') + '</button>' +
-        '<label class="meta"><input type="checkbox" ' + (f.autoDownload ? 'checked' : '') +
-          ' onchange="rssSetAuto(' + i + ', this.checked)"> Auto-download</label>' +
-        '<button class="danger" onclick="rssRemoveFeed(' + i + ')">Remove</button>' +
+        '<button class="secondary" onclick="event.stopPropagation();rssOpenFeed(' + i + ')">Open</button>' +
+        '<button class="secondary" onclick="event.stopPropagation();rssRefreshFeed(' + i + ')">' + iconSvg('refresh') + 'Refresh</button>' +
       '</div>' +
-      itemsBlock +
     '</div>';
   }).join('');
+
+  if (rssWindowFeed !== null) renderRssFeedWindow();
 }
 
-// Takes the feed's INDEX in rssFeeds, not the feed URL itself - the URL
-// can contain characters (and JSON.stringify always adds surrounding
-// double quotes) that would terminate the onclick="..." attribute early
-// and corrupt the card's HTML, the same bug fixed in Online Search's
-// "Open Page" button. A plain number in the attribute has no such risk.
-function renderRssItems(feedIndex) {
-  const feed = rssFeeds[feedIndex].feed;
-  const items = rssItemsByFeed[feed];
-  if (!items) return '<div class="meta">Loading items...</div>';
-  if (items.length === 0) return '<div class="meta">No items yet</div>';
+// Taps and long presses on the feed cards and on the items of an open feed.
+(function() {
+  let pressTimer = null;
+  let startX = 0;
+  let startY = 0;
 
-  return '<div class="actions" style="margin-top:4px;"><button class="secondary" onclick="rssAddAll(' +
-      feedIndex + ')">Add All</button></div>' +
-    items.map(function(item, i) {
-      const bits = [];
-      if (item.sizeText) bits.push(escapeHtml(item.sizeText));
+  function stop() {
+    if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+  }
 
-      return '<div class="card">' +
-        '<div class="name">' + escapeHtml(item.title) + (item.added ? ' (Added)' : '') + '</div>' +
-        (bits.length ? '<div class="meta">' + bits.join(' &middot; ') + '</div>' : '') +
-        '<div class="actions">' +
-          '<button onclick="rssAddItem(' + feedIndex + ', ' + i + ')">Add</button>' +
-          (item.webPage ? '<button class="secondary" onclick="rssOpenItemPage(' + feedIndex + ', ' + i + ')">Open Page</button>' : '') +
-        '</div>' +
-      '</div>';
-    }).join('');
+  function target(e) {
+    if (!e.target || !e.target.closest) return null;
+    const feedList = document.getElementById('rssFeedList');
+    const itemList = document.getElementById('rssFeedItems');
+    const card = e.target.closest('.rssCard');
+    if (card && feedList && feedList.contains(card)) return { kind: 'feed', el: card };
+    const row = e.target.closest('.rssItemRow');
+    if (row && itemList && itemList.contains(row)) return { kind: 'item', el: row };
+    return null;
+  }
+
+  function fire(t) {
+    rssSuppressClickUntil = Date.now() + 900;
+    if (t.kind === 'feed') rssFeedMenu(Number(t.el.getAttribute('data-rss-index')));
+    else rssItemMenu(Number(t.el.getAttribute('data-item-index')));
+  }
+
+  document.addEventListener('touchstart', function(e) {
+    stop();
+    const t = target(e);
+    if (!t || !e.touches || e.touches.length !== 1) return;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    pressTimer = setTimeout(function() { pressTimer = null; fire(t); }, 550);
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function(e) {
+    if (!pressTimer || !e.touches || !e.touches[0]) return;
+    if (Math.abs(e.touches[0].clientX - startX) > 10 || Math.abs(e.touches[0].clientY - startY) > 10) stop();
+  }, { passive: true });
+  document.addEventListener('touchend', stop, { passive: true });
+  document.addEventListener('touchcancel', stop, { passive: true });
+
+  document.addEventListener('contextmenu', function(e) {
+    const t = target(e);
+    if (!t) return;
+    e.preventDefault();
+    stop();
+    if (!document.getElementById('webChoiceOverlay')) fire(t);
+  });
+
+  document.getElementById('rssFeedList').addEventListener('click', function(e) {
+    if (Date.now() < rssSuppressClickUntil) return;
+    const card = e.target.closest ? e.target.closest('.rssCard') : null;
+    if (!card) return;
+    rssOpenFeed(Number(card.getAttribute('data-rss-index')));
+  });
+})();
+
+// Press and hold a feed card: Refresh / Open / Edit / Remove (as in the app).
+function rssFeedMenu(i) {
+  const f = rssFeeds[i];
+  if (!f) return;
+  webChoice('RSS feed', f.title, [
+    { label: 'Refresh', hint: '', icon: 'refresh' },
+    { label: 'Open', hint: '', icon: 'folder' },
+    { label: 'Edit', hint: '', icon: 'edit' },
+    { label: 'Remove', hint: '', icon: 'trashred' }
+  ], function(which) {
+    if (which === 0) rssRefreshFeed(i);
+    else if (which === 1) rssOpenFeed(i);
+    else if (which === 2) openRssEdit(f.feed);
+    else if (which === 3) rssConfirmRemove(f.feed);
+  });
 }
 
-async function rssToggleItems(i) {
-  const feed = rssFeeds[i].feed;
+// Press and hold an item: open its page / copy its link.
+function rssItemMenu(i) {
+  if (rssWindowFeed === null) return;
+  const item = (rssItemsByFeed[rssWindowFeed] || [])[i];
+  if (!item) return;
 
-  if (rssOpenItemsFeed === feed) {
-    rssOpenItemsFeed = null;
-    renderRssFeeds();
+  const choices = [];
+  const actions = [];
+
+  if (item.webPage) {
+    choices.push({ label: 'Open on the torrent website', hint: 'Opens the page in a new tab', icon: 'connection' });
+    actions.push(function() { window.open(item.webPage, '_blank'); });
+  }
+
+  const link = item.link || item.webPage || '';
+
+  if (link) {
+    const isMagnet = link.toLowerCase().indexOf('magnet:') === 0;
+    choices.push({ label: isMagnet ? 'Copy magnet link' : 'Copy link', hint: 'Copies it to the clipboard', icon: 'copy' });
+    actions.push(async function() {
+      const ok = await copyText(link);
+      if (ok) document.getElementById('rssFeedStatus').textContent = 'Link copied';
+      else window.prompt('Copy this manually:', link);
+    });
+  }
+
+  if (choices.length === 0) {
+    document.getElementById('rssFeedStatus').textContent = 'This item has no web page or link';
     return;
   }
 
-  rssOpenItemsFeed = feed;
-  delete rssItemsByFeed[feed];
-  renderRssFeeds();
-
-  try {
-    const res = await api('/api/rss/items?feed=' + encodeURIComponent(feed));
-    const data = await res.json();
-    rssItemsByFeed[feed] = data.ok ? (data.items || []) : [];
-  } catch (e) {
-    rssItemsByFeed[feed] = [];
-  }
-
-  if (rssOpenItemsFeed === feed) renderRssFeeds();
+  webChoice('Feed item', item.title, choices, function(which) { actions[which](); });
 }
 
-async function rssRefreshFeed(i) {
-  const feed = rssFeeds[i].feed;
-  try {
-    await api('/api/rss/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feed: feed })
-    });
-  } catch (e) {}
+// ---- the feed in its own window -------------------------------------
+async function rssOpenFeed(i) {
+  const f = rssFeeds[i];
+  if (!f) return;
 
-  if (rssOpenItemsFeed === feed) delete rssItemsByFeed[feed];
+  rssWindowFeed = f.feed;
+  document.getElementById('rssPanel').style.display = 'none';
+  document.getElementById('rssEditPanel').style.display = 'none';
+  document.getElementById('rssFeedPanel').style.display = 'block';
+  window.scrollTo(0, 0);
+
+  renderRssFeedWindow();
+  rssWindowIdleStatus();
+
+  if (!rssItemsByFeed[f.feed]) await rssToggleItemsReload(f.feed);
+}
+
+function closeRssFeed() {
+  rssWindowFeed = null;
+  document.getElementById('rssFeedPanel').style.display = 'none';
+  document.getElementById('rssPanel').style.display = 'block';
   loadRssFeeds();
-  if (rssOpenItemsFeed === feed) rssToggleItemsReload(feed);
+}
+
+function rssWindowIdleStatus() {
+  const k = rssFeedByUrl(rssWindowFeed);
+  if (k < 0) return;
+  const f = rssFeeds[k];
+  const last = f.lastRefresh ? new Date(f.lastRefresh).toLocaleString() : 'not refreshed yet';
+  document.getElementById('rssFeedStatus').textContent =
+    f.itemCount + ' item(s) • Auto-download: ' + (f.autoDownload ? 'On' : 'Off') + ' • ' + (f.lastRefresh ? 'updated ' + last : last);
+}
+
+function renderRssFeedWindow() {
+  const k = rssFeedByUrl(rssWindowFeed);
+  if (k < 0) { closeRssFeed(); return; }
+
+  const f = rssFeeds[k];
+  const items = rssItemsByFeed[f.feed];
+
+  document.getElementById('rssFeedTitle').textContent = f.title;
+  document.getElementById('rssFeedUrl').textContent = f.feed;
+  document.getElementById('rssFeedRefreshBtn').innerHTML = iconSvg('refresh') + 'Refresh';
+  document.getElementById('rssFeedAutoBtn').textContent = 'Auto-download: ' + (f.autoDownload ? 'On' : 'Off');
+
+  const addAll = document.getElementById('rssFeedAddAllBtn');
+  addAll.textContent = 'Add all (' + (items ? items.length : f.itemCount) + ')';
+  addAll.disabled = !items || items.length === 0;
+
+  const list = document.getElementById('rssFeedItems');
+
+  if (!items) {
+    list.innerHTML = '<div class="meta"><span class="metaSpin"></span>Loading items...<div class="metaBar"><i></i></div></div>';
+    return;
+  }
+
+  if (items.length === 0) {
+    list.innerHTML = '<div class="meta" style="padding:12px 0;">No items yet. Tap Refresh.</div>';
+    return;
+  }
+
+  list.innerHTML = items.map(function(item, n) {
+    const meta = [];
+    if (item.sizeText) meta.push(escapeHtml(item.sizeText));
+    if (item.added) meta.push('✔ Added');
+
+    return '<div class="card rssItemRow" data-item-index="' + n + '" style="display:flex;align-items:center;gap:10px;margin:8px 0;">' +
+      '<div style="flex:1;min-width:0;">' +
+        '<div class="name" style="font-size:15px;word-break:break-word;">' + escapeHtml(item.title) + '</div>' +
+        (meta.length ? '<div class="meta">' + meta.join(' &bull; ') + '</div>' : '') +
+      '</div>' +
+      '<button style="width:88px;flex:none;" onclick="rssAddItem(' + k + ', ' + n + ')">' + (item.added ? 'Added' : 'Add') + '</button>' +
+    '</div>';
+  }).join('');
 }
 
 async function rssToggleItemsReload(feed) {
@@ -7295,33 +7733,171 @@ async function rssToggleItemsReload(feed) {
   renderRssFeeds();
 }
 
-async function rssSetAuto(i, checked) {
-  const feed = rssFeeds[i].feed;
-  try {
-    await api('/api/rss/set_auto', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ feed: feed, enabled: checked ? 'true' : 'false' })
-    });
-  } catch (e) {}
-  loadRssFeeds();
-}
+// Refreshes one feed, with the same messages as the app.
+async function rssDoRefresh(feed) {
+  const k = rssFeedByUrl(feed);
+  const title = k >= 0 ? rssFeeds[k].title : 'feed';
+  const stats = [document.getElementById('rssStatus'), document.getElementById('rssFeedStatus')];
+  stats.forEach(function(el) { setBusyText(el, 'Refreshing ' + title + '...', true); });
 
-async function rssRemoveFeed(i) {
-  const feed = rssFeeds[i].feed;
-  if (!confirm('Remove this feed? Its cached items and settings are removed too.')) return;
-
+  let msg;
   try {
-    await api('/api/rss/remove_feed', {
+    const res = await api('/api/rss/refresh', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ feed: feed })
     });
-  } catch (e) {}
+    const data = await res.json();
+    if (!data.ok) msg = data.error || 'Refresh could not run right now.';
+    else if (data.feedsFailed > 0) msg = 'Could not refresh this feed. See the Execution Log.';
+    else if (data.newItems > 0) msg = 'Refreshed: ' + data.newItems + ' new item(s).';
+    else msg = 'Refreshed, no new items.';
+  } catch (e) {
+    msg = 'Refresh could not run right now.';
+  }
 
-  if (rssOpenItemsFeed === feed) rssOpenItemsFeed = null;
   delete rssItemsByFeed[feed];
-  loadRssFeeds();
+  await loadRssFeeds();
+  if (rssWindowFeed === feed) await rssToggleItemsReload(feed);
+  stats.forEach(function(el) { el.textContent = msg; });
+}
+
+function rssRefreshFeed(i) {
+  const f = rssFeeds[i];
+  if (f) rssDoRefresh(f.feed);
+}
+
+function rssWindowRefresh() {
+  if (rssWindowFeed !== null) rssDoRefresh(rssWindowFeed);
+}
+
+function rssWindowAddAll() {
+  const k = rssFeedByUrl(rssWindowFeed);
+  if (k >= 0) rssAddAll(k);
+}
+
+// Auto-download on/off. Turning it on asks first, because from then on the
+// app adds torrents by itself.
+function rssWindowToggleAuto() {
+  const k = rssFeedByUrl(rssWindowFeed);
+  if (k < 0) return;
+  const f = rssFeeds[k];
+
+  async function setAuto(on) {
+    try {
+      await api('/api/rss/set_auto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feed: f.feed, enabled: on ? 'true' : 'false' })
+      });
+    } catch (e) {}
+    await loadRssFeeds();
+    rssWindowIdleStatus();
+    document.getElementById('rssFeedStatus').textContent = 'Auto-download turned ' + (on ? 'on' : 'off');
+  }
+
+  if (f.autoDownload) { setAuto(false); return; }
+
+  const refreshOff = document.getElementById('rssIntervalSelect').value === '0';
+  webBox('Auto-download new items?', null, '',
+    'Every new item that appears in this feed from now on is added to your downloads automatically. ' +
+    'Items already in the feed are not added (use Add all for those).' +
+    (refreshOff ? ' Auto refresh is Off, so new items are only found when you tap Refresh now.' : '') +
+    ' ' + f.feed,
+    'Turn on',
+    async function() { await setAuto(true); return true; });
+}
+
+function rssWindowRemove() {
+  if (rssWindowFeed !== null) rssConfirmRemove(rssWindowFeed);
+}
+
+function rssConfirmRemove(feed) {
+  webBox('Remove RSS feed?', null, '',
+    'This feed and its saved items will be removed: ' + feed,
+    'Remove',
+    async function() {
+      try {
+        await api('/api/rss/remove_feed', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ feed: feed })
+        });
+      } catch (e) {}
+
+      delete rssItemsByFeed[feed];
+      if (rssWindowFeed === feed) {
+        rssWindowFeed = null;
+        document.getElementById('rssFeedPanel').style.display = 'none';
+        document.getElementById('rssPanel').style.display = 'block';
+      }
+      await loadRssFeeds();
+      document.getElementById('rssStatus').textContent = 'Feed removed';
+      return true;
+    }, true);
+}
+
+// ---- Add feed / Edit feed screen -------------------------------------
+function openRssEdit(feed) {
+  rssEditFeed = feed;
+  const k = feed ? rssFeedByUrl(feed) : -1;
+  const f = k >= 0 ? rssFeeds[k] : null;
+
+  document.getElementById('rssEditHeading').textContent = f ? 'Edit feed' : 'Add feed';
+  document.getElementById('rssEditTitle').value = f ? (f.customTitle || '') : '';
+  document.getElementById('rssEditUrl').value = f ? f.feed : '';
+  document.getElementById('rssEditAuto').checked = !!(f && f.autoDownload);
+  document.getElementById('rssEditFilter').value = f ? (f.filter || '') : '';
+  document.getElementById('rssEditRegex').checked = !!(f && f.filterRegex);
+  document.getElementById('rssEditMsg').textContent = '';
+  document.getElementById('rssEditSaveBtn').innerHTML = iconSvg('save') + 'Save';
+
+  document.getElementById('rssPanel').style.display = 'none';
+  document.getElementById('rssFeedPanel').style.display = 'none';
+  document.getElementById('rssEditPanel').style.display = 'block';
+  window.scrollTo(0, 0);
+}
+
+async function closeRssEdit() {
+  rssEditFeed = null;
+  rssWindowFeed = null;
+  document.getElementById('rssEditPanel').style.display = 'none';
+  document.getElementById('rssFeedPanel').style.display = 'none';
+  document.getElementById('rssPanel').style.display = 'block';
+  await loadRssFeeds();
+}
+
+async function rssEditSave() {
+  const msg = document.getElementById('rssEditMsg');
+  const url = document.getElementById('rssEditUrl').value.trim();
+  msg.textContent = '';
+
+  if (!url) { msg.textContent = 'Enter a feed URL'; return; }
+
+  const adding = rssEditFeed === null;
+
+  try {
+    const res = await api('/api/rss/save_feed', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        old: rssEditFeed || '',
+        url: url,
+        title: document.getElementById('rssEditTitle').value,
+        auto: document.getElementById('rssEditAuto').checked ? 'true' : 'false',
+        filter: document.getElementById('rssEditFilter').value,
+        regex: document.getElementById('rssEditRegex').checked ? 'true' : 'false'
+      })
+    });
+    const data = await res.json();
+    if (!data.ok) { msg.textContent = data.error || 'Could not save the feed'; return; }
+  } catch (e) {
+    msg.textContent = 'Could not save the feed';
+    return;
+  }
+
+  await closeRssEdit();
+  document.getElementById('rssStatus').textContent = adding ? 'Feed added' : 'Feed saved';
 }
 
 // Resolves an RSS item (without adding it yet) and routes it into the
@@ -7376,8 +7952,14 @@ async function rssAddAll(feedIndex) {
   const feed = rssFeeds[feedIndex].feed;
   const items = (rssItemsByFeed[feed] || []).filter(function(it) { return !it.added; });
   if (items.length === 0) { alert('Nothing new to add'); return; }
-  if (!confirm('Add all ' + items.length + ' item(s) of this feed?')) return;
 
+  webBox('Add all items?', null, '',
+    'Add all ' + items.length + ' item(s) of this feed to your downloads? Items that are already in your list are skipped. ' + feed,
+    'Add all',
+    async function() { rssRunAddAll(feed, items); return true; });
+}
+
+async function rssRunAddAll(feed, items) {
   for (const item of items) {
     try {
       const res = await api('/api/rss/resolve_item', {
@@ -7762,7 +8344,7 @@ async function toggleFiles(index) {
   openFilesTab = 'general';
   lastFilesList = [];
   panel.style.display = 'block';
-  panel.innerHTML = '<div class="name">Files</div><div class="empty">Loading...</div>';
+  panel.innerHTML = '<div class="name">Files</div><div class="empty"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></div>';
   notePanelOpened();
 
   try {
@@ -7847,9 +8429,9 @@ function renderFilesPanel() {
     // download/upload SpeedGraphView (rounded dark panel, grid, two
     // smooth gradient-filled lines) so it reads as part of the same app.
     body = '<canvas id="swarmHealthCanvas" width="600" height="420" style="width:100%;height:420px;display:block;margin-bottom:8px;"></canvas>' +
-      '<pre id="tabText" style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>';
+      '<pre id="tabText" style="white-space:pre-wrap;max-height:300px;overflow:auto;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>';
   } else if (openFilesTab === 'pieces') {
-    body = '<pre id="tabText" style="white-space:pre-wrap;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>' +
+    body = '<pre id="tabText" style="white-space:pre-wrap;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>' +
       '<div class="meta" style="margin-top:8px;">' +
         '<span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#4DA3FF;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> downloaded &nbsp; ' +
         '<span style="display:inline-block;width:9px;height:9px;margin:0 8px 0 7px;background:#4CD964;outline:1.5px dashed #ECEFF1;outline-offset:3px;"></span> downloading &nbsp; ' +
@@ -7875,7 +8457,7 @@ function renderFilesPanel() {
       : (openFilesTab === 'peers')
         ? '<div class="actions" style="margin:0 0 8px 0;"><button class="secondary" onclick="openAddPeer(' + index + ')">' + iconSvg('addpeer') + 'Add Peer</button></div>'
         : '';
-    body = generalBar + tabActions + '<pre id="tabText" style="white-space:pre-wrap;max-height:360px;overflow:auto;background:#0003;padding:8px;border-radius:6px;">Loading...</pre>';
+    body = generalBar + tabActions + '<pre id="tabText" style="white-space:pre-wrap;max-height:360px;overflow:auto;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>';
   } else {
     body = '<div class="actions" style="position:sticky;top:0;z-index:5;background:var(--bg);padding:8px 0;margin:0;">' +
         '<button class="secondary" onclick="toggleFiles(' + index + ')">Close</button>' +
@@ -7927,7 +8509,7 @@ function renderFilesPanel() {
   // torrent may already have data on disk (never a plain prefs-only
   // change). Lives on the General tab, same place the app puts it.
   const saveFolderRow = (openFilesTab === 'general')
-    ? '<div class="meta" style="margin-top:8px;" id="torrentSaveFolderText">Loading current folder...</div>' +
+    ? '<div class="meta" style="margin-top:8px;" id="torrentSaveFolderText"><span class="metaSpin"></span>Loading current folder...</div>' +
       '<div class="actions">' +
         '<button class="secondary" onclick="changeTorrentSaveFolder(' + index + ')">' + pictureIcon(SAVEFOLDER_IMG) + 'Change Save Folder</button>' +
       '</div>'
@@ -8068,6 +8650,46 @@ async function copyTorrentInfo(index, what) {
 // Share the magnet link through the browser's share sheet (phones and
 // some desktop browsers, HTTPS pages only). Where sharing is not available
 // the link is copied instead.
+// Selection menu "Share Magnet Link": the magnet links of every selected
+// torrent, one per line (same as the app). Torrents whose magnet is not
+// ready yet are skipped and reported.
+async function shareSelectedMagnets() {
+  if (selectedTorrents.size === 0) { alert('No torrents selected'); return; }
+
+  const indexes = Array.from(selectedTorrents).sort(function(a, b) { return a - b; });
+  const magnets = [];
+  let skipped = 0;
+
+  for (const index of indexes) {
+    try {
+      const res = await api('/api/torrent_info?index=' + index);
+      const data = await res.json();
+      if (data.ok && data.magnet && String(data.magnet).indexOf('magnet:') === 0) magnets.push(data.magnet);
+      else skipped++;
+    } catch (e) {
+      skipped++;
+    }
+  }
+
+  if (magnets.length === 0) { alert('No magnet links ready yet'); return; }
+
+  const text = magnets.join('\n');
+
+  if (navigator.share) {
+    try {
+      await navigator.share({ title: 'Magnet links', text: text });
+    } catch (e) {
+      // closed without sharing
+    }
+  } else {
+    const ok = await copyText(text);
+    if (ok) alert('Sharing is not available in this browser - ' + magnets.length + ' magnet link(s) copied instead');
+    else window.prompt('Copy this manually:', text);
+  }
+
+  if (skipped > 0) alert(magnets.length + ' of ' + (magnets.length + skipped) + ' shared, ' + skipped + ' not ready');
+}
+
 async function shareTorrentMagnet(index) {
   try {
     const res = await api('/api/torrent_info?index=' + index);
@@ -8283,7 +8905,7 @@ async function loadTextTab(index, tab) {
 // true = textarea, false = one-line input, null = no input (just a
 // question). onOk(text) returns a promise of true to close the box, or a
 // string to show as a message and keep it open.
-function webBox(title, multiline, placeholder, hint, okLabel, onOk) {
+function webBox(title, multiline, placeholder, hint, okLabel, onOk, actionFirst) {
   const old = document.getElementById('webBoxOverlay');
   if (old) old.remove();
   const ov = document.createElement('div');
@@ -8316,10 +8938,14 @@ function webBox(title, multiline, placeholder, hint, okLabel, onOk) {
   row.style.cssText = 'display:flex;justify-content:flex-end;gap:10px;margin-top:14px;';
   const cancel = document.createElement('button');
   cancel.className = 'secondary';
-  cancel.textContent = 'Cancel';
+  cancel.innerHTML = iconSvg('selectnone') + 'Cancel';
   cancel.onclick = function() { ov.remove(); };
   const ok = document.createElement('button');
-  ok.textContent = okLabel;
+  // Same icons as the app's dialog buttons (by label).
+  const okIcons = { 'remove': 'trashred', 'delete': 'trashred', 'rename': 'edit', 'save': 'save', 'close': 'selectnone' };
+  const okIcon = okIcons[String(okLabel).toLowerCase()];
+  ok.innerHTML = (okIcon ? iconSvg(okIcon) : '') + escapeHtml(okLabel);
+  if (okIcon === 'trashred') ok.className = 'danger';
   ok.onclick = async function() {
     ok.disabled = true;
     try {
@@ -8331,8 +8957,13 @@ function webBox(title, multiline, placeholder, hint, okLabel, onOk) {
     }
     ok.disabled = false;
   };
-  row.appendChild(cancel);
-  row.appendChild(ok);
+  if (actionFirst) {
+    row.appendChild(ok);
+    row.appendChild(cancel);
+  } else {
+    row.appendChild(cancel);
+    row.appendChild(ok);
+  }
   box.appendChild(row);
   ov.appendChild(box);
   document.body.appendChild(ov);
@@ -8841,6 +9472,170 @@ function fileTypeIcon(name) {
   return '\u{1F4C1}'; // 📁
 }
 
+// Long press (or right-click) on a file in the Files tab opens the same
+// menu as the app's long press on Open: Open / Share / Delete / Rename.
+(function() {
+  let pressTimer = null;
+  let startX = 0;
+  let startY = 0;
+
+  function cardOf(target) {
+    const panel = document.getElementById('filesPanel');
+    if (!panel || openFilesTab !== 'files' || !target || !target.closest) return null;
+    const card = target.closest('.card[data-file-index]');
+    return (card && panel.contains(card)) ? card : null;
+  }
+
+  function stop() {
+    if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+  }
+
+  document.addEventListener('touchstart', function(e) {
+    stop();
+    const card = cardOf(e.target);
+    if (!card || !e.touches || e.touches.length !== 1) return;
+    startX = e.touches[0].clientX;
+    startY = e.touches[0].clientY;
+    pressTimer = setTimeout(function() {
+      pressTimer = null;
+      showFileMenu(card);
+    }, 550);
+  }, { passive: true });
+
+  document.addEventListener('touchmove', function(e) {
+    if (!pressTimer || !e.touches || !e.touches[0]) return;
+    if (Math.abs(e.touches[0].clientX - startX) > 10 || Math.abs(e.touches[0].clientY - startY) > 10) stop();
+  }, { passive: true });
+  document.addEventListener('touchend', stop, { passive: true });
+  document.addEventListener('touchcancel', stop, { passive: true });
+
+  document.addEventListener('contextmenu', function(e) {
+    const card = cardOf(e.target);
+    if (!card) return;
+    e.preventDefault();
+    stop();
+    showFileMenu(card);
+  });
+})();
+
+function webChoice(kind, title, choices, onPick) {
+  const old = document.getElementById('webChoiceOverlay');
+  if (old) return;
+  const ov = document.createElement('div');
+  ov.id = 'webChoiceOverlay';
+  ov.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.6);z-index:9998;display:flex;align-items:center;justify-content:center;padding:16px;';
+  const box = document.createElement('div');
+  box.style.cssText = 'background:#2B2D33;border-radius:16px;width:100%;max-width:460px;color:#fff;box-sizing:border-box;overflow:hidden;';
+  const head = document.createElement('div');
+  head.style.cssText = 'background:#353840;padding:16px 20px;border-bottom:3px solid #4DD0C2;';
+  head.innerHTML = '<div style="font-size:14px;color:#AAB2BD;">' + escapeHtml(kind) + '</div>' +
+    '<div style="font-size:20px;font-weight:bold;word-break:break-all;margin-top:2px;">' + escapeHtml(title) + '</div>';
+  box.appendChild(head);
+  const list = document.createElement('div');
+  list.style.cssText = 'max-height:55vh;overflow:auto;padding:0 20px;';
+  choices.forEach(function(c, i) {
+    const row = document.createElement('div');
+    row.style.cssText = 'display:flex;align-items:center;gap:16px;padding:16px 0;cursor:pointer;' + (i > 0 ? 'border-top:1px solid #444850;' : '');
+    row.innerHTML = '<span style="width:34px;height:34px;display:inline-flex;align-items:center;justify-content:center;flex:none;">' + iconSvg(c.icon).replace('class="ico"', 'class="ico" style="width:32px;height:32px;margin:0;"') + '</span>' +
+      '<span><div style="font-size:20px;">' + escapeHtml(c.label) + '</div>' +
+      '<div style="font-size:15px;color:#AAB2BD;">' + escapeHtml(c.hint) + '</div></span>';
+    row.onclick = function() { ov.remove(); onPick(i); };
+    list.appendChild(row);
+  });
+  box.appendChild(list);
+  const cancel = document.createElement('div');
+  cancel.style.cssText = 'display:flex;align-items:center;gap:16px;padding:16px 20px;border-top:3px solid #4DD0C2;cursor:pointer;color:#4DD0C2;font-size:22px;';
+  cancel.innerHTML = '<span style="width:34px;height:34px;display:inline-flex;align-items:center;justify-content:center;flex:none;">' + iconSvg('selectnone').replace('class="ico"', 'class="ico" style="width:34px;height:34px;margin:0;"') + '</span>Cancel';
+  cancel.onclick = function() { ov.remove(); };
+  box.appendChild(cancel);
+  ov.onclick = function(e) { if (e.target === ov) ov.remove(); };
+  ov.appendChild(box);
+  document.body.appendChild(ov);
+}
+
+async function reloadFilesList(index) {
+  try {
+    const res = await api('/api/torrent_files?index=' + index);
+    const data = await res.json();
+    if (openFilesIndex !== index) return;
+    if (data.ok && data.ready) {
+      lastFilesList = data.files || [];
+      renderFilesPanel();
+    }
+  } catch (e) {}
+}
+
+function showFileMenu(card) {
+  const index = openFilesIndex;
+  const fileIndex = Number(card.getAttribute('data-file-index'));
+  if (index === null || !isFinite(fileIndex)) return;
+
+  let f = null;
+  for (let i = 0; i < lastFilesList.length; i++) {
+    if (lastFilesList[i].index === fileIndex) { f = lastFilesList[i]; break; }
+  }
+  if (!f) return;
+
+  const baseName = String(f.name || '').split('/').pop();
+  const streamUrl = '/stream/' + index + '/' + f.index + '/' + encodeURIComponent(baseName).replace(/'/g, '%27');
+  const downloadUrl = '/download/' + index + '/' + f.index;
+
+  const choices = [
+    { label: 'Open', hint: 'Opens it in the browser', icon: 'files' },
+    { label: 'Share', hint: 'Sends it to another app', icon: 'share' },
+    { label: 'Delete', hint: 'Removes the file from the phone', icon: 'trashred' },
+    { label: 'Rename', hint: 'Changes the file name', icon: 'edit' }
+  ];
+
+  webChoice('File', baseName, choices, function(which) {
+    if (which === 0) {
+      window.open(streamUrl, '_blank');
+    } else if (which === 1) {
+      const absolute = location.origin + downloadUrl;
+      if (navigator.share) {
+        navigator.share({ title: baseName, url: absolute }).catch(function() {});
+      } else {
+        webBox('Share', false, '', 'Copy this link and send it from any app.', 'Close', function() { return true; });
+        const inp = document.querySelector('#webBoxOverlay input');
+        if (inp) { inp.value = absolute; inp.select(); }
+      }
+    } else if (which === 2) {
+      webBox('Delete file?', null, '', baseName, 'Delete', async function() {
+        const res = await api('/api/torrent_file_delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: String(index), file: String(f.index) })
+        });
+        const data = await res.json();
+        if (!data.ok) return data.error || 'Could not delete file';
+        reloadFilesList(index);
+        return true;
+      });
+    } else if (which === 3) {
+      webBox('Rename file', false, 'File name', '', 'Rename', async function(value) {
+        const name = String(value || '').trim();
+        if (!name) return 'Name cannot be empty';
+        const res = await api('/api/torrent_file_rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: String(index), file: String(f.index), name: name })
+        });
+        const data = await res.json();
+        if (!data.ok) return data.error || 'Could not rename file';
+        reloadFilesList(index);
+        return true;
+      });
+      const inp = document.querySelector('#webBoxOverlay input');
+      if (inp) {
+        inp.value = baseName;
+        inp.focus();
+        const dot = baseName.lastIndexOf('.');
+        try { inp.setSelectionRange(0, dot > 0 ? dot : baseName.length); } catch (e) {}
+      }
+    }
+  });
+}
+
 function renderFileRow(torrentIndex, f) {
   const rowId = 'frow_' + torrentIndex + '_' + f.index;
   const baseName = String(f.name || '').split('/').pop();
@@ -9042,11 +9837,11 @@ async function streamTorrent(index, preFile) {
       const begin = function() {
         const tag = best.kind === 'video' ? 'video' : 'audio';
         box.innerHTML = '<' + tag + ' id="streamEl" controls autoplay style="width:100%;max-height:300px;" src="' + url + '"></' + tag + '>';
-        status.textContent = 'Buffering ' + baseName + ' - the first pieces are loading...';
+        setBusyText(status, 'Buffering ' + baseName + ' - the first pieces are loading...', true);
 
         const el = document.getElementById('streamEl');
-        el.addEventListener('waiting', function() { status.textContent = 'Buffering...'; });
-        el.addEventListener('stalled', function() { status.textContent = 'Waiting for more data from peers...'; });
+        el.addEventListener('waiting', function() { setBusyText(status, 'Buffering...', true); });
+        el.addEventListener('stalled', function() { setBusyText(status, 'Waiting for more data from peers...', true); });
         el.addEventListener('playing', function() { status.textContent = 'Playing ' + baseName; });
         el.addEventListener('error', function() {
           status.textContent = 'This browser cannot play this file (MKV and some codecs are not supported). Use the Stream button in the app instead.';
@@ -9127,10 +9922,16 @@ async function playMedia(rowId, url, kind) {
   }
 }
 
+// Status line with the same teal spinner as "Fetching magnet metadata".
+function setBusyText(el, text, withBar) {
+  if (el) el.innerHTML = '<span class="metaSpin"></span>' + escapeHtml(text) +
+    (withBar ? '<div class="metaBar"><i></i></div>' : '');
+}
+
 async function viewText(rowId, url, partOnly) {
   if (partOnly) { viewTextChunk(rowId, url, true); return; }
   const el = document.getElementById(rowId);
-  el.innerHTML = '<div class="empty">Loading...</div>';
+  el.innerHTML = '<div class="empty"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></div>';
   try {
     const res = await fetch(url);
     const text = await res.text();
@@ -9153,7 +9954,7 @@ async function viewTextChunk(rowId, url, reset) {
   if (reset || !st) {
     st = { url: url, next: 0, total: 0, text: '' };
     textViewState[rowId] = st;
-    el.innerHTML = '<div class="empty">Loading...</div>';
+    el.innerHTML = '<div class="empty"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></div>';
   }
 
   try {
@@ -9228,6 +10029,7 @@ const VIEW_KEY = 'torrentor_wui_view';
 const VIEW_PANELS = [
   ['globalStatsPanel', 'openGlobalStats'],
   ['storagePanel', 'openStorage'],
+  ['portFwdPanel', 'openPortFwd'],
   ['executionLogPanel', 'openExecutionLog'],
   ['notificationsPanel', 'openNotifications'],
   ['backupPanel', 'openBackup'],

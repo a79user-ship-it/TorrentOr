@@ -7545,6 +7545,10 @@ class MainActivity : AppCompatActivity() {
         currentDetailsContentText = null
         currentDetailsFileListLayout = null
 
+        stopNetworkFeaturesAutoRefresh()
+        stopStorageAutoRefresh()
+        stopGlobalStatsAutoRefresh()
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
@@ -7569,24 +7573,100 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 16, 0, 16)
         }
 
+        val density = resources.displayMetrics.density
+
+        val autoRefreshNote = TextView(this).apply {
+            text = "Auto-refresh: Every 1 second"
+            textSize = 16f
+            setTextColor(Color.parseColor("#4FD1C5"))
+            autoRefreshDrawable()?.let {
+                setCompoundDrawablesRelativeWithIntrinsicBounds(it, null, null, null)
+            }
+            compoundDrawablePadding = (8 * density).toInt()
+        }
+
+        // Reloads every second while this screen is open. It shares the
+        // Global Statistics timer slot, which every other screen already
+        // stops when it opens, so it can never keep running elsewhere.
+        isGlobalStatsScreenActive = true
+
+        val portRunnable = object : Runnable {
+            override fun run() {
+                if (!isGlobalStatsScreenActive) {
+                    return
+                }
+
+                try {
+                    statusText.text = TorrentNative.getPortForwardingStatus()
+                } catch (_: Throwable) {
+                    // Keep the screen alive even if the status is briefly unavailable.
+                }
+
+                handler.postDelayed(this, 1000L)
+            }
+        }
+
+        globalStatsRefreshRunnable = portRunnable
+        handler.postDelayed(portRunnable, 1000L)
+
+        // Refresh press: the same teal spinner and sliding bar as "Fetching
+        // magnet metadata", shown for a moment while the status is read again.
+        val waitTeal = Color.rgb(0x4D, 0xD0, 0xC2)
+        val waitSpinner = ProgressBar(this).apply {
+            isIndeterminate = true
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(waitTeal)
+        }
+        val waitLabel = TextView(this).apply {
+            text = "Refreshing..."
+            textSize = 16f
+            setTextColor(Color.WHITE)
+        }
+        val waitRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            visibility = android.view.View.GONE
+            addView(waitSpinner, LinearLayout.LayoutParams(64, 64).apply { rightMargin = 24 })
+            addView(waitLabel)
+        }
+        val waitBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(waitTeal)
+            scaleY = 3f
+            visibility = android.view.View.GONE
+        }
+
         val refreshButton = Button(this).apply {
             text = "Refresh"
             setOnClickListener {
-                statusText.text = try {
-                    TorrentNative.getPortForwardingStatus()
-                } catch (e: Throwable) {
-                    "Could not load port forwarding status"
-                }
+                waitRow.visibility = android.view.View.VISIBLE
+                waitBar.visibility = android.view.View.VISIBLE
+
+                handler.postDelayed({
+                    statusText.text = try {
+                        TorrentNative.getPortForwardingStatus()
+                    } catch (e: Throwable) {
+                        "Could not load port forwarding status"
+                    }
+
+                    waitRow.visibility = android.view.View.GONE
+                    waitBar.visibility = android.view.View.GONE
+                }, 700L)
             }
         }
 
         val backButton = Button(this).apply {
             text = "Back"
-            setOnClickListener { showMainScreen() }
+            setOnClickListener {
+                stopGlobalStatsAutoRefresh()
+                showMainScreen()
+            }
         }
 
         root.addView(title)
         root.addView(statusText)
+        root.addView(autoRefreshNote)
+        root.addView(waitRow)
+        root.addView(waitBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 36).apply { topMargin = 8; bottomMargin = 8 })
         root.addView(refreshButton)
         root.addView(backButton)
 
