@@ -726,6 +726,40 @@ object UpdateChecker {
             .trim()
     }
 
+    // For the Web UI's "Check for updates": the same GitHub answer, the same
+    // "newer than installed" rule and the same release-note sections as the
+    // app's dialog, returned as JSON. It only reports; nothing is installed.
+    fun checkForWeb(ctx: Context): String {
+        val prefs = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val installed = installedVersion(ctx)
+        val r = cachedResult(prefs) ?: fetchLatest().also { saveCache(prefs, it) }
+        val o = JSONObject()
+        o.put("ok", r.ok)
+        o.put("notFound", r.notFound)
+        o.put("installed", installed)
+        if (r.ok) {
+            val latest = versionNumbers(r.tag)
+            val newer = latest.isNotEmpty() && compare(latest, versionNumbers(installed)) > 0
+            o.put("newer", newer)
+            o.put("version", if (latest.isEmpty()) r.tag else latest.joinToString("."))
+            o.put("url", r.url)
+            if (newer) {
+                val arr = org.json.JSONArray()
+                for (sec in parseSections(r.notes)) {
+                    val so = JSONObject()
+                    so.put("title", sec.title)
+                    so.put("color", String.format("#%06X", 0xFFFFFF and sectionColor(sec.title)))
+                    val items = org.json.JSONArray()
+                    for (it in sec.items) items.put(it)
+                    so.put("items", items)
+                    arr.put(so)
+                }
+                o.put("sections", arr)
+            }
+        }
+        return o.toString()
+    }
+
     private const val CACHE_MS = 30L * 60L * 1000L
 
     private fun cachedResult(prefs: android.content.SharedPreferences): Result? {

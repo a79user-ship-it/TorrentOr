@@ -15164,7 +15164,7 @@ class MainActivity : AppCompatActivity() {
                 UpdateChecker.check(this@MainActivity, true)
             }
         }
-        TabIcons.apply(updateRow, "refreshteal", 54, 18, true)
+        TabIcons.apply(updateRow, "updatearrow", 54, 18, true)
         card.addView(
             updateRow,
             LinearLayout.LayoutParams(

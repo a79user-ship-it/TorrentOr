@@ -129,6 +129,31 @@ object TabIcons {
             s("M20.5 15a9 9 0 1 1-2.1-9.4L22 9", "#4FD1C5", 2.6f),
             s("M22 3v6h-6", "#4FD1C5", 2.6f)
         ),
+        "updatearrow" to listOf(
+            // Down arrow with a small progress bar underneath (Check for updates).
+            s("M12 2.5v11", "#4FD1C5", 2.8f),
+            s("M7 9l5 5 5-5", "#4FD1C5", 2.8f),
+            s("M5 20.2h14", "#ECEFF1", 4f),
+            s("M5 20.2h14", "#0A2558", 2.4f),
+            s("M5 20.2h8.6", "#4FD1C5", 2.4f)
+        ),
+        "updategear" to listOf(
+            // Gear (eight teeth and a ring) with a teal update arrow inside
+            // and a small progress bar underneath.
+            s("M12 1.6V4", "#ECEFF1", 2.6f),
+            s("M12 16V18.4", "#ECEFF1", 2.6f),
+            s("M3.6 10H6", "#ECEFF1", 2.6f),
+            s("M18 10H20.4", "#ECEFF1", 2.6f),
+            s("M16.2 5.8L18.1 3.9", "#ECEFF1", 2.6f),
+            s("M16.2 14.2L18.1 16.1", "#ECEFF1", 2.6f),
+            s("M7.8 14.2L5.9 16.1", "#ECEFF1", 2.6f),
+            s("M7.8 5.8L5.9 3.9", "#ECEFF1", 2.6f),
+            s("M7.2 10a4.8 4.8 0 1 0 9.6 0a4.8 4.8 0 1 0 -9.6 0z", "#ECEFF1", 3.2f),
+            s("M9.9 9.2A2.2 2.2 0 0 1 13.9 8.9", "#4FD1C5", 1.3f),
+            s("M14.1 10.8A2.2 2.2 0 0 1 10.1 11.1", "#4FD1C5", 1.3f),
+            s("M5 21.5H19", "#78909C", 3.4f),
+            s("M5 21.5H13", "#4FD1C5", 3.4f)
+        ),
         "settings" to listOf(
             s("M12 2.5v3", "#90A4AE", 3f),
             s("M12 18.5v3", "#90A4AE", 3f),
