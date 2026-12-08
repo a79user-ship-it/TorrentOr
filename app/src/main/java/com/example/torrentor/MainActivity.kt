@@ -1467,13 +1467,9 @@ class MainActivity : AppCompatActivity() {
         val themeNow = themeOrder.indexOf(
             getSharedPreferences("prefs", MODE_PRIVATE).getString("theme_color", "blue")
         ).coerceAtLeast(0)
-        // White numbers, except on the two light button colours (Orange and
-        // Light Blue) where white would be hard to read: dark there.
-        val themeNumberColor =
-            if (themeOrder[themeNow] == "orange" || themeOrder[themeNow] == "blue")
-                Color.parseColor("#0A1A33")
-            else
-                Color.WHITE
+        // The theme numbers are bold white on every theme.
+        val themeNumberColor = Color.WHITE
+
         val themePrevNumber = (themeNow - 1 + themeCount) % themeCount + 1
         val themeNextNumber = (themeNow + 1) % themeCount + 1
 
