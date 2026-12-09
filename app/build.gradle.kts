@@ -18,6 +18,10 @@ val keystoreProps = Properties().apply {
 // ABIs to build. ARM always; x86_64 is added automatically as soon as its
 // prebuilt libtorrent exists at app/src/main/jniLibs/x86_64/ - until then it
 // is skipped, so the build can never fail for a missing x86_64 library.
+// Run the release build with -PsplitApks to get one APK per CPU type plus a
+// universal one. Without it the build is the same single APK as before.
+val splitApks = project.hasProperty("splitApks")
+
 val appAbis = mutableListOf("arm64-v8a", "armeabi-v7a").apply {
     if (file("src/main/jniLibs/x86_64/libtorrent-rasterbar.so").exists()) {
         add("x86_64")
@@ -35,11 +39,14 @@ android {
 
         // (changed) Raise versionCode with every release you install over an
         // older one. Android refuses an update whose versionCode is lower.
-        versionCode = 650
-        versionName = "7.29"
+        versionCode = 655
+        versionName = "7.34"
 
-        ndk {
-            abiFilters += appAbis
+        // The ndk filter and split APKs cannot be used together.
+        if (!splitApks) {
+            ndk {
+                abiFilters += appAbis
+            }
         }
 
         externalNativeBuild {
@@ -47,6 +54,16 @@ android {
                 cppFlags += "-std=c++17"
                 abiFilters(*appAbis.toTypedArray())
             }
+        }
+    }
+
+    // (added) One APK per CPU type plus a universal APK, only with -PsplitApks.
+    splits {
+        abi {
+            isEnable = splitApks
+            reset()
+            include(*appAbis.toTypedArray())
+            isUniversalApk = true
         }
     }
 

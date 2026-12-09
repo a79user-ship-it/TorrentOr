@@ -6538,8 +6538,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         // This dialog (used for the default save folder and for a single
-        // torrent's save folder) uses light blue button text.
-        val pickerBlue = Color.parseColor("#64B5F6")
+        // torrent's save folder) uses white button text; the arrows stay blue.
+        val pickerBlue = Color.WHITE
         fun styleBlue(b: Button) {
             b.tag = "keep_text_color"
             b.setTextColor(pickerBlue)
@@ -6694,12 +6694,6 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         dialog.show()
-
-        for (which in intArrayOf(
-            AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL
-        )) {
-            dialog.getButton(which)?.setTextColor(pickerBlue)
-        }
 
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             showCreateFolderDialog(currentDir) { newFolder ->

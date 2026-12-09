@@ -4720,8 +4720,8 @@ object WebUiServer {
     <div class="card" style="max-width:480px;width:92%;max-height:80vh;display:flex;flex-direction:column;">
       <div class="name">Choose Folder</div>
       <div class="row">
-        <button class="secondary" id="folderPickerBackBtn" aria-label="Back"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5"/><path d="M11 5l-7 7 7 7"/></svg></button>
-        <button class="secondary" id="folderPickerForwardBtn" aria-label="Forward"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15"/><path d="M13 5l7 7-7 7"/></svg></button>
+        <button class="secondary" id="folderPickerBackBtn" aria-label="Back"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#1F5BFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5"/><path d="M11 5l-7 7 7 7"/></svg></button>
+        <button class="secondary" id="folderPickerForwardBtn" aria-label="Forward"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#1F5BFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15"/><path d="M13 5l7 7-7 7"/></svg></button>
       </div>
       <div class="meta" id="folderPickerPath" style="word-break:break-all;"></div>
       <div id="folderPickerList" style="overflow:auto;flex:1;margin:8px 0;"></div>
@@ -7659,7 +7659,7 @@ async function navigateFolderPicker(path) {
 
     if (data.parent) {
       folderPickerRowPaths.push(data.parent);
-      rows.push('<button class="secondary" style="display:block;width:100%;margin-bottom:4px;" onclick="folderPickerGoToIndex(' + (folderPickerRowPaths.length - 1) + ')"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg> Up</button>');
+      rows.push('<button class="secondary" style="display:block;width:100%;margin-bottom:4px;" onclick="folderPickerGoToIndex(' + (folderPickerRowPaths.length - 1) + ')"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#1F5BFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg> Up</button>');
     }
 
     if ((data.subfolders || []).length === 0) {
