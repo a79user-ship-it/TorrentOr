@@ -2511,6 +2511,7 @@ class MainActivity : AppCompatActivity() {
                         IconMenuItem("Force Recheck", "recheck", true) { forceRecheckSelected.performClick() },
                         IconMenuItem("Reannounce", "reannounce", true) { forceReannounceSelected.performClick() },
                         IconMenuItem("Share Magnet Link", "share", true) { shareSelectedMagnets() },
+                        IconMenuItem("Open destination folder", "folder", true) { openSelectedDestinationFolder() },
                         // "Move..." opens a second small menu with the four moves.
                         IconMenuItem(
                             "Move...", "move", true,
@@ -6536,6 +6537,14 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
         }
 
+        // This dialog (used for the default save folder and for a single
+        // torrent's save folder) uses light blue button text.
+        val pickerBlue = Color.parseColor("#64B5F6")
+        fun styleBlue(b: Button) {
+            b.tag = "keep_text_color"
+            b.setTextColor(pickerBlue)
+        }
+
         // Feature: Back/Forward folder history, browser-style. "Up" only
         // ever moves one level toward the root, so once you've gone up
         // past a folder you picked, there was no way back to it short of
@@ -6544,8 +6553,19 @@ class MainActivity : AppCompatActivity() {
         val backStack = mutableListOf<File>()
         val forwardStack = mutableListOf<File>()
 
-        val backButton = Button(this).apply { text = "<" }
-        val forwardButton = Button(this).apply { text = ">" }
+        // Real arrow pictures instead of the text characters "<" and ">".
+        val backButton = Button(this).apply {
+            text = ""
+            contentDescription = "Back"
+            TabIcons.apply(this, "arrowleftb", 26, 0)
+            styleBlue(this)
+        }
+        val forwardButton = Button(this).apply {
+            text = ""
+            contentDescription = "Forward"
+            TabIcons.apply(this, "arrowrightb", 26, 0)
+            styleBlue(this)
+        }
 
         fun refreshContents() {
             try {
@@ -6554,11 +6574,15 @@ class MainActivity : AppCompatActivity() {
 
                 backButton.isEnabled = backStack.isNotEmpty()
                 forwardButton.isEnabled = forwardStack.isNotEmpty()
+                backButton.alpha = if (backButton.isEnabled) 1f else 0.4f
+                forwardButton.alpha = if (forwardButton.isEnabled) 1f else 0.4f
 
                 val parent = currentDir.parentFile
                 if (parent != null) {
                     val upRow = Button(this).apply {
-                        text = ".. (Up)"
+                        text = "Up"
+                        TabIcons.apply(this, "arrowupb", 22, 8)
+                        styleBlue(this)
                         setOnClickListener {
                             backStack.add(currentDir)
                             forwardStack.clear()
@@ -6588,6 +6612,7 @@ class MainActivity : AppCompatActivity() {
                 for (folder in subFolders) {
                     val row = Button(this).apply {
                         text = folder.name
+                        styleBlue(this)
                         setOnClickListener {
                             backStack.add(currentDir)
                             forwardStack.clear()
@@ -6669,6 +6694,12 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         dialog.show()
+
+        for (which in intArrayOf(
+            AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL
+        )) {
+            dialog.getButton(which)?.setTextColor(pickerBlue)
+        }
 
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             showCreateFolderDialog(currentDir) { newFolder ->
@@ -9923,8 +9954,13 @@ class MainActivity : AppCompatActivity() {
 
         fun refreshAnnounceTorrentButtons() {
             val hash = getSafeTorrentHashForAction(torrentIndex)
+            // A torrent with no choice of its own follows the global switch
+            // (Network Features), which is On unless turned off.
+            val key = normalizeHashForDateKey(hash)
+            val globalOn = getSharedPreferences("network_features", MODE_PRIVATE)
+                .getBoolean("announce_all", true)
             val on = hash.isNotBlank() &&
-                announceAllPrefs.getBoolean(normalizeHashForDateKey(hash), false)
+                (if (announceAllPrefs.contains(key)) announceAllPrefs.getBoolean(key, false) else globalOn)
             announceTorrentOn.text = if (on) "[Announce to all trackers: On]" else "Announce to all trackers: On"
             announceTorrentOff.text = if (!on) "[Off]" else "Off"
             if (on) {
@@ -9959,8 +9995,8 @@ class MainActivity : AppCompatActivity() {
         announceTorrentOff.setOnClickListener {
             val hash = getSafeTorrentHashForAction(torrentIndex)
             if (hash.isNotBlank()) {
-                announceAllPrefs.edit().remove(normalizeHashForDateKey(hash)).apply()
-                Toast.makeText(this@MainActivity, "Announce to all trackers turned off for this torrent", Toast.LENGTH_SHORT).show()
+                announceAllPrefs.edit().putBoolean(normalizeHashForDateKey(hash), false).apply()
+                Toast.makeText(this@MainActivity, "Off for this torrent: no extra announces every 30 min", Toast.LENGTH_SHORT).show()
                 refreshAnnounceTorrentButtons()
             }
         }
@@ -10081,7 +10117,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val openFolderButton = Button(this).apply {
-            text = "Open Folder"
+            text = "Open destination folder"
             setOnClickListener {
                 val hash = getSafeTorrentHashForAction(torrentIndex)
                 val folder = getSavedSaveFolderForHash(hash) ?: getGlobalSaveFolder()
@@ -11547,6 +11583,305 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openDownloadFolder(path: String = getGlobalSaveFolder()) {
+        // First choice: let the user pick any installed file manager and show
+        // the folder in it. File managers ask for a folder in different ways
+        // (document link or plain path, and different type names), so every
+        // way is tried and the managers that accept any of them are merged
+        // into one "Open with" list. If none accepts, fall back to the
+        // system folder screen below.
+        try {
+            val viewAuthority = buildDocumentAuthorityForPath(path) ?: "primary:Download"
+            val docUri = DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents",
+                viewAuthority
+            )
+            val fileUri = Uri.fromFile(File(path))
+
+            val variants = listOf(
+                Pair(docUri, DocumentsContract.Document.MIME_TYPE_DIR),
+                Pair(docUri, "resource/folder"),
+                Pair(fileUri, "resource/folder"),
+                Pair(fileUri, "inode/directory"),
+                Pair(fileUri, DocumentsContract.Document.MIME_TYPE_DIR)
+            )
+
+            val found = LinkedHashMap<String, Intent>()
+            for ((uri, mime) in variants) {
+                val probe = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, mime)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
+                }
+                for (ri in packageManager.queryIntentActivities(probe, 0)) {
+                    val ai = ri.activityInfo ?: continue
+                    if (ai.packageName == packageName) continue
+                    if (!found.containsKey(ai.packageName)) {
+                        found[ai.packageName] = Intent(probe).setClassName(ai.packageName, ai.name)
+                    }
+                }
+            }
+
+            if (found.isNotEmpty()) {
+                val list = found.values.toList()
+                val chooser = Intent.createChooser(list[0], "Open destination folder")
+                if (list.size > 1) {
+                    chooser.putExtra(
+                        Intent.EXTRA_INITIAL_INTENTS,
+                        list.drop(1).toTypedArray()
+                    )
+                }
+                // Some managers need a plain file path; Android normally
+                // refuses to hand one out, so allow it for this one call.
+                val oldPolicy = android.os.StrictMode.getVmPolicy()
+                try {
+                    android.os.StrictMode.setVmPolicy(
+                        android.os.StrictMode.VmPolicy.Builder().build()
+                    )
+                    startActivity(chooser)
+                } finally {
+                    android.os.StrictMode.setVmPolicy(oldPolicy)
+                }
+                return
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+
+        // No file manager accepts a folder request: let the user pick one of
+        // the installed file managers instead.
+        showFileManagerPicker(path)
+    }
+
+    // Names/packages of well-known file managers, plus any launcher app whose
+    // name says "file", "explorer" or "commander".
+    private fun findInstalledFileManagers(): List<Pair<String, android.content.pm.ResolveInfo>> {
+        val known = setOf(
+            "com.cxinventor.file.explorer", "com.estrongs.android.pop",
+            "com.mixplorer", "pl.solidexplorer2", "nextapp.fx",
+            "com.google.android.apps.nbu.files", "com.coloros.filemanager",
+            "com.oplus.filemanager", "com.alphainventor.filemanager",
+            "com.lonelycatgames.Xplore", "com.ghisler.android.TotalCommander",
+            "bin.mt.plus", "com.amaze.filemanager", "com.mi.android.globalFileexplorer",
+            "org.openintents.filemanager", "com.speedsoftware.rootexplorer",
+            "com.android.documentsui", "com.google.android.documentsui"
+        )
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val out = mutableListOf<Pair<String, android.content.pm.ResolveInfo>>()
+        val seen = HashSet<String>()
+        for (ri in packageManager.queryIntentActivities(launcher, 0)) {
+            val pkg = ri.activityInfo?.packageName ?: continue
+            if (pkg == packageName || !seen.add(pkg)) continue
+            val label = ri.loadLabel(packageManager).toString()
+            val low = label.lowercase()
+            val looksLikeManager = pkg in known ||
+                    low.contains("file") || low.contains("explorer") || low.contains("commander")
+            if (looksLikeManager) out.add(Pair(label, ri))
+        }
+        return out.sortedBy { it.first.lowercase() }
+    }
+
+    // Lists the installed file managers. Picking one copies the folder's path
+    // and opens that app (a manager cannot be told which folder to show).
+    private var fileManagerCache: List<Pair<String, android.content.pm.ResolveInfo>>? = null
+
+    private fun showFileManagerPicker(path: String, chooseOnly: Boolean = false) {
+        val cached = fileManagerCache
+        if (cached != null) {
+            openSavedOrPick(path, cached, chooseOnly)
+            return
+        }
+        // Looking through every installed app takes a moment: do it off the
+        // screen thread once, and remember the answer.
+        Thread {
+            val found = try {
+                findInstalledFileManagers()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+            runOnUiThread {
+                fileManagerCache = found
+                openSavedOrPick(path, found, chooseOnly)
+            }
+        }.start()
+    }
+
+    // If a file manager was saved with "Always use this one" and is still
+    // installed, open it straight away; otherwise show the list.
+    private fun openSavedOrPick(
+        path: String,
+        managers: List<Pair<String, android.content.pm.ResolveInfo>>,
+        chooseOnly: Boolean = false
+    ) {
+        val saved = getSharedPreferences("file_manager_pref", MODE_PRIVATE)
+            .getString("package", null)
+        val match = managers.firstOrNull { it.second.activityInfo.packageName == saved }
+        if (!chooseOnly && saved != null && match != null) {
+            launchFileManager(path, match.first, match.second)
+        } else {
+            showFileManagerPickerNow(path, managers, chooseOnly)
+        }
+    }
+
+    // Opens the folder in the chosen file manager, and copies its path as a
+    // backup for managers that ignore the folder.
+    private fun launchFileManager(
+        path: String,
+        label: String,
+        ri: android.content.pm.ResolveInfo
+    ) {
+        try {
+            val cm = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newPlainText("Folder path", path))
+
+            // Many managers open the folder they are given when started
+            // straight at their main screen with the folder as data.
+            // Ones that ignore it just open normally.
+            val direct = Intent(Intent.ACTION_VIEW).apply {
+                setClassName(ri.activityInfo.packageName, ri.activityInfo.name)
+                setDataAndType(Uri.fromFile(File(path)), "resource/folder")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val oldPolicy = android.os.StrictMode.getVmPolicy()
+            var started = false
+            try {
+                android.os.StrictMode.setVmPolicy(
+                    android.os.StrictMode.VmPolicy.Builder().build()
+                )
+                startActivity(direct)
+                started = true
+            } catch (_: Exception) {
+            } finally {
+                android.os.StrictMode.setVmPolicy(oldPolicy)
+            }
+            if (started) {
+                Toast.makeText(this, "Folder path copied", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            val launch = packageManager.getLaunchIntentForPackage(ri.activityInfo.packageName)
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                startActivity(launch)
+                Toast.makeText(this, "Folder path copied", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Could not open $label", Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            Toast.makeText(this, "Could not open $label", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showFileManagerPickerNow(
+        path: String,
+        managers: List<Pair<String, android.content.pm.ResolveInfo>>,
+        chooseOnly: Boolean = false
+    ) {
+        val d = resources.displayMetrics.density
+
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * d).toInt(), (8 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+        }
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setView(ScrollView(this).apply { addView(list) })
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.window?.setBackgroundDrawable(
+            android.graphics.drawable.ColorDrawable(Color.rgb(28, 30, 38))
+        )
+
+        list.addView(TextView(this).apply {
+            text = if (chooseOnly) "Choose file manager" else "Open destination folder"
+            setTextColor(Color.WHITE)
+            textSize = 20f
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setPadding(0, (8 * d).toInt(), 0, (10 * d).toInt())
+        })
+
+        list.addView(TextView(this).apply {
+            text = if (chooseOnly) {
+                "Pick the file manager to use for Open destination folder."
+            } else {
+                "Pick a file manager. The folder path is copied so you can go to it:\n$path"
+            }
+            setTextColor(Color.LTGRAY)
+            textSize = 14f
+            setPadding(0, 0, 0, (10 * d).toInt())
+        })
+
+        fun addRow(label: String, icon: android.graphics.drawable.Drawable?, onPick: () -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                minimumHeight = (54 * d).toInt()
+                setPadding(0, (6 * d).toInt(), 0, (6 * d).toInt())
+                isClickable = true
+                setOnClickListener {
+                    dialog.dismiss()
+                    onPick()
+                }
+            }
+            if (icon != null) {
+                row.addView(
+                    android.widget.ImageView(this).apply { setImageDrawable(icon) },
+                    LinearLayout.LayoutParams((40 * d).toInt(), (40 * d).toInt())
+                )
+            }
+            row.addView(TextView(this).apply {
+                text = label
+                setTextColor(Color.WHITE)
+                textSize = 17f
+                setPadding((14 * d).toInt(), 0, 0, 0)
+            })
+            list.addView(row)
+        }
+
+        val rememberBox = android.widget.CheckBox(this).apply {
+            text = "Always use this one"
+            setTextColor(Color.WHITE)
+            textSize = 15f
+            buttonTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+        }
+        if (!chooseOnly) list.addView(rememberBox)
+
+        for ((label, ri) in managers) {
+            addRow(label, ri.loadIcon(packageManager)) {
+                if (chooseOnly || rememberBox.isChecked) {
+                    getSharedPreferences("file_manager_pref", MODE_PRIVATE).edit()
+                        .putString("package", ri.activityInfo.packageName).apply()
+                }
+                if (chooseOnly) {
+                    Toast.makeText(this, "$label will be used", Toast.LENGTH_SHORT).show()
+                } else {
+                    launchFileManager(path, label, ri)
+                }
+            }
+        }
+
+        if (managers.isEmpty()) {
+            list.addView(TextView(this).apply {
+                text = "No file manager apps found."
+                setTextColor(Color.WHITE)
+                textSize = 16f
+            })
+        }
+
+        if (!chooseOnly) {
+            addRow("System folder screen", null) { openFolderWithSystemPicker(path) }
+        } else {
+            addRow("Ask me each time", null) {
+                getSharedPreferences("file_manager_pref", MODE_PRIVATE).edit().clear().apply()
+                Toast.makeText(this, "The list will show each time", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        dialog.show()
+        dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Color.WHITE)
+    }
+
+    private fun openFolderWithSystemPicker(path: String) {
         try {
             val authority = buildDocumentAuthorityForPath(path) ?: "primary:Download"
 
@@ -11651,13 +11986,61 @@ class MainActivity : AppCompatActivity() {
 
             val mimeType = getMimeType(file)
 
+            // An .apk goes straight to the system installer: wrapping it in an
+            // "Open with" list makes Android drop the install request. If this
+            // app is not yet allowed to install apps, open that Settings screen.
+            if (file.extension.equals("apk", ignoreCase = true)) {
+                if (!packageManager.canRequestPackageInstalls()) {
+                    Toast.makeText(
+                        this,
+                        "Allow TorrentOr to install apps, then tap the file again",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    startActivity(
+                        Intent(
+                            android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                    )
+                    return
+                }
+
+                val install = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(uri, "application/vnd.android.package-archive")
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(install)
+                return
+            }
+
+            // Video and audio go to the player by real file path: players such
+            // as VLC then know the file name and show it. (The shared-link
+            // form makes them show "Unknown".) Everything else keeps the
+            // shared link, which needs no storage access in the other app.
+            val isMedia = mimeType.startsWith("video/") || mimeType.startsWith("audio/")
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, mimeType)
+                if (isMedia) {
+                    setDataAndType(Uri.fromFile(file), mimeType)
+                } else {
+                    setDataAndType(uri, mimeType)
+                }
+                putExtra("title", file.name)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
 
-            startActivity(Intent.createChooser(intent, "Open with"))
+            // Android normally refuses to hand out a plain file path; allow it
+            // for this one call.
+            val oldPolicy = android.os.StrictMode.getVmPolicy()
+            try {
+                android.os.StrictMode.setVmPolicy(
+                    android.os.StrictMode.VmPolicy.Builder().build()
+                )
+                startActivity(Intent.createChooser(intent, "Open with"))
+            } finally {
+                android.os.StrictMode.setVmPolicy(oldPolicy)
+            }
         } catch (e: Exception) {
             e.printStackTrace()
 
@@ -14412,6 +14795,18 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val openDestButton = Button(this).apply {
+            text = "Open destination folder"
+            setOnClickListener { openDownloadFolder(getGlobalSaveFolder()) }
+        }
+
+        val chooseManagerButton = Button(this).apply {
+            text = "Choose file manager"
+            setOnClickListener {
+                showFileManagerPicker(getGlobalSaveFolder(), true)
+            }
+        }
+
         val newFolderButton = Button(this).apply {
             text = "Create Folder Here"
             setOnClickListener {
@@ -14429,6 +14824,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(title)
         root.addView(info)
         root.addView(changeButton)
+        root.addView(openDestButton)
+        root.addView(chooseManagerButton)
         root.addView(newFolderButton)
         root.addView(back)
 
@@ -15238,6 +15635,19 @@ class MainActivity : AppCompatActivity() {
     // Share the magnet links of the selected torrents through the share
     // sheet, one link per line. Torrents without a magnet link yet (metadata
     // not loaded) are skipped and counted in a short note.
+    private fun openSelectedDestinationFolder() {
+        if (selectedTorrents.size != 1) {
+            Toast.makeText(
+                this,
+                "Select exactly one torrent to open its folder",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+        val hash = getSafeTorrentHashForAction(selectedTorrents.first())
+        openDownloadFolder(getSavedSaveFolderForHash(hash) ?: getGlobalSaveFolder())
+    }
+
     private fun shareSelectedMagnets() {
         if (selectedTorrents.isEmpty()) {
             Toast.makeText(this, "No torrents selected", Toast.LENGTH_SHORT).show()

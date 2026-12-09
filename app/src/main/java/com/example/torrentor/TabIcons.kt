@@ -383,6 +383,30 @@ object TabIcons {
             f("M7 14h10v7H7z", "#E3F2FD"),
             s("M12 4.5v3", "#1E88E5", 1.8f)
         ),
+        "arrowleftb" to listOf(
+            s("M20 12H5", "#64B5F6", 3f),
+            s("M11 5l-7 7 7 7", "#64B5F6", 3f)
+        ),
+        "arrowrightb" to listOf(
+            s("M4 12h15", "#64B5F6", 3f),
+            s("M13 5l7 7-7 7", "#64B5F6", 3f)
+        ),
+        "arrowupb" to listOf(
+            s("M12 19V5", "#64B5F6", 3f),
+            s("M6 11l6-6 6 6", "#64B5F6", 3f)
+        ),
+        "arrowleft" to listOf(
+            s("M20 12H5", "#2EC4B6", 3f),
+            s("M11 5l-7 7 7 7", "#2EC4B6", 3f)
+        ),
+        "arrowright" to listOf(
+            s("M4 12h15", "#2EC4B6", 3f),
+            s("M13 5l7 7-7 7", "#2EC4B6", 3f)
+        ),
+        "arrowup" to listOf(
+            s("M12 19V5", "#2EC4B6", 3f),
+            s("M6 11l6-6 6 6", "#2EC4B6", 3f)
+        ),
         "back" to listOf(
             s("M20 12H5", "#FFA726", 3f),
             s("M11 5l-7 7 7 7", "#FFA726", 3f)

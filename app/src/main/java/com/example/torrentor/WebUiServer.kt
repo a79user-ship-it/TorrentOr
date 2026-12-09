@@ -2083,9 +2083,17 @@ object WebUiServer {
             false
         }
 
+        // A torrent with no choice of its own follows the global switch
+        // (Network Features), which is On unless turned off - same as the app.
         val announceAll = try {
-            appContext?.getSharedPreferences("torrent_announce_all", Context.MODE_PRIVATE)
-                ?.getBoolean(pieceSettingKey(hash), false) ?: false
+            val announcePrefs = appContext?.getSharedPreferences("torrent_announce_all", Context.MODE_PRIVATE)
+            val announceKey = pieceSettingKey(hash)
+            if (announcePrefs != null && announcePrefs.contains(announceKey)) {
+                announcePrefs.getBoolean(announceKey, false)
+            } else {
+                appContext?.getSharedPreferences("network_features", Context.MODE_PRIVATE)
+                    ?.getBoolean("announce_all", true) ?: true
+            }
         } catch (_: Throwable) {
             false
         }
@@ -2119,7 +2127,7 @@ object WebUiServer {
             if (enabled) {
                 ed.putBoolean(pieceSettingKey(hash), true)
             } else {
-                ed.remove(pieceSettingKey(hash))
+                ed.putBoolean(pieceSettingKey(hash), false)
             }
             ed.apply()
             if (enabled) {
@@ -4364,6 +4372,13 @@ object WebUiServer {
   button.danger { background: var(--danger-soft); color: var(--danger); }
   @media (hover: hover) { button.danger:hover { background: var(--danger-soft-hover); } }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
+  /* Choose Folder box: clear, bold white text on every button and line. */
+  #folderPickerOverlay button,
+  #folderPickerOverlay .meta,
+  #folderPickerOverlay .name,
+  #folderPickerOverlay input { color: #FFFFFF; font-weight: 700; }
+  #folderPickerOverlay .meta { font-size: 14px; }
+  #folderPickerOverlay button svg { vertical-align: -5px; flex-shrink: 0; }
   /* Pressed colour for every tappable thing: a teal tint laid over whatever
      the element's own colour is (works on black and dark buttons too), red
      tint for the red buttons, a softer tint on big cards. Set by the
@@ -4705,8 +4720,8 @@ object WebUiServer {
     <div class="card" style="max-width:480px;width:92%;max-height:80vh;display:flex;flex-direction:column;">
       <div class="name">Choose Folder</div>
       <div class="row">
-        <button class="secondary" id="folderPickerBackBtn">&larr;</button>
-        <button class="secondary" id="folderPickerForwardBtn">&rarr;</button>
+        <button class="secondary" id="folderPickerBackBtn" aria-label="Back"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 12H5"/><path d="M11 5l-7 7 7 7"/></svg></button>
+        <button class="secondary" id="folderPickerForwardBtn" aria-label="Forward"><svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h15"/><path d="M13 5l7 7-7 7"/></svg></button>
       </div>
       <div class="meta" id="folderPickerPath" style="word-break:break-all;"></div>
       <div id="folderPickerList" style="overflow:auto;flex:1;margin:8px 0;"></div>
@@ -7644,7 +7659,7 @@ async function navigateFolderPicker(path) {
 
     if (data.parent) {
       folderPickerRowPaths.push(data.parent);
-      rows.push('<button class="secondary" style="display:block;width:100%;margin-bottom:4px;" onclick="folderPickerGoToIndex(' + (folderPickerRowPaths.length - 1) + ')">.. (Up)</button>');
+      rows.push('<button class="secondary" style="display:block;width:100%;margin-bottom:4px;" onclick="folderPickerGoToIndex(' + (folderPickerRowPaths.length - 1) + ')"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="#64B5F6" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg> Up</button>');
     }
 
     if ((data.subfolders || []).length === 0) {
@@ -7728,7 +7743,16 @@ document.getElementById('folderPickerUseBtn').addEventListener('click', function
   if (onPicked) onPicked(path);
 });
 
-document.getElementById('folderPickerCancelBtn').addEventListener('click', closeFolderPicker);
+document.getElementById('folderPickerCancelBtn').addEventListener('click', function() {
+  // While the New Folder name box is open, Cancel only closes that box.
+  const nameInput = document.getElementById('folderPickerNewNameInput');
+  if (nameInput.style.display !== 'none') {
+    nameInput.style.display = 'none';
+    nameInput.value = '';
+    return;
+  }
+  closeFolderPicker();
+});
 
 // ---------------------------------------------------------------------
 // Feature: RSS Feeds - same RssManager the app's own RSS screen uses
