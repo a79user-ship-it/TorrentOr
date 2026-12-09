@@ -714,6 +714,48 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Small "Refreshed" note after pressing Refresh, so the press visibly
+    // does something (same look as the Web UI's note). Drawn over the whole
+    // window near the bottom and hidden again after about 1.5 seconds.
+    private var refreshNoteView: TextView? = null
+    private val refreshNoteHide = Runnable {
+        refreshNoteView?.visibility = android.view.View.GONE
+    }
+
+    private fun showRefreshNote() {
+        val decor = window.decorView as? android.widget.FrameLayout ?: return
+        val d = resources.displayMetrics.density
+        var v = refreshNoteView
+        if (v == null || v.parent == null) {
+            v = TextView(this).apply {
+                text = "Refreshed"
+                textSize = 17f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                gravity = android.view.Gravity.CENTER
+                setPadding((22 * d).toInt(), (12 * d).toInt(), (22 * d).toInt(), (12 * d).toInt())
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(Color.parseColor("#0D47A1"))
+                    setStroke((5 * d).toInt(), Color.BLACK)
+                    cornerRadius = 0f
+                }
+                elevation = 40 * d
+            }
+            decor.addView(
+                v,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                    android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL
+                ).apply { bottomMargin = (96 * d).toInt() }
+            )
+            refreshNoteView = v
+        }
+        v.visibility = android.view.View.VISIBLE
+        handler.removeCallbacks(refreshNoteHide)
+        handler.postDelayed(refreshNoteHide, 1600L)
+    }
+
     // Sticky action bar shown at the top of the main screen while
     // torrents are being selected (long-press a torrent to start).
     private var selectionBar: LinearLayout? = null
@@ -756,6 +798,14 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Selection mode survives Android closing this screen in the
+        // background (switching to other apps for a while): put the ticked
+        // torrents back before the main screen is built.
+        if (savedInstanceState != null && savedInstanceState.getBoolean("select_mode", false)) {
+            selectMode = true
+            savedInstanceState.getIntArray("selected_torrents")?.forEach { selectedTorrents.add(it) }
+        }
 
         installDeepBlueButtonWatcher()
 
@@ -1194,6 +1244,12 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         uiVisible = false
         super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("select_mode", selectMode)
+        outState.putIntArray("selected_torrents", selectedTorrents.toIntArray())
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
@@ -2251,6 +2307,40 @@ class MainActivity : AppCompatActivity() {
         root.addView(selectFile)
         root.addView(searchBox)
         root.addView(clearSearch)
+        speedGraphPeriodSec = getSharedPreferences("speed_graph", MODE_PRIVATE)
+            .getInt("period_sec", 60)
+            .let { saved -> if (speedGraphPeriods.any { it.second == saved }) saved else 60 }
+        val periodDensity = resources.displayMetrics.density
+        val periodButton = TextView(this).apply {
+            text = speedGraphPeriodLabel(speedGraphPeriodSec) + "  \u25BE"
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            minHeight = (48 * periodDensity).toInt()
+            setPadding((16 * periodDensity).toInt(), 0, (16 * periodDensity).toInt(), 0)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#2D2D2D"))
+                setStroke((3 * periodDensity).toInt(), Color.BLACK)
+                cornerRadius = 0f
+            }
+            setOnClickListener { showSpeedPeriodPopup(this) }
+        }
+        val periodRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, (10 * periodDensity).toInt(), 0, (8 * periodDensity).toInt())
+            addView(TextView(this@MainActivity).apply {
+                text = "Period:"
+                textSize = 17f
+                setTextColor(Color.WHITE)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(0, 0, (12 * periodDensity).toInt(), 0)
+            })
+            addView(periodButton)
+        }
+        root.addView(periodRow)
+        refreshSpeedGraph()
         val speedGraphFrame = FrameLayout(this)
         // The graph keeps its own height and bottom margin; the speed text
         // floats over its top-left corner.
@@ -2558,6 +2648,7 @@ class MainActivity : AppCompatActivity() {
                 trackerInfoStamp = 0L
                 reuseStatusOnce = false
                 updateTorrentList()
+                showRefreshNote()
             }
         }
         // "Refresh" text right next to the icon (tapping it refreshes too).
@@ -5266,9 +5357,67 @@ class MainActivity : AppCompatActivity() {
         var autoScroll = logPrefs.getBoolean("auto_scroll", true)
         var lastShownId = 0L
 
+        // A small coloured icon in front of a label (used for the ticks).
+        fun iconLabel(view: TextView, iconName: String, label: String, sizeDp: Int = 20): CharSequence {
+            val sb = android.text.SpannableStringBuilder()
+            val icon = if (iconName == "logerror") {
+                val px = (sizeDp * resources.displayMetrics.density).toInt()
+                androidx.core.content.ContextCompat.getDrawable(this, R.drawable.ic_log_error)
+                    ?.mutate()
+                    ?.also { it.setBounds(0, 0, px, px) }
+            } else {
+                TabIcons.inlineDrawable(view, iconName, sizeDp)
+            }
+            if (icon != null) {
+                val st = sb.length
+                sb.append("\uFFFC")
+                sb.setSpan(
+                    CenteredImageSpan(icon), st, st + 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                sb.append(" ")
+            }
+            sb.append(label)
+            return sb
+        }
+
+        // The four ticks are big full-width rows: the whole row is the tap
+        // target, with a large tick box, a big icon and a gap between rows.
+        fun styleTickRow(box: CheckBox) {
+            val d = resources.displayMetrics.density
+            val boxPx = (30 * d).toInt()
+            val gapPx = (8 * d).toInt()
+            // A tick box is always drawn flush left, ignoring the view's left
+            // padding (which only pushes the text), so the row's left margin
+            // is part of the drawable instead.
+            val leftInsetPx = (12 * d).toInt()
+            val states = android.graphics.drawable.StateListDrawable()
+            states.addState(
+                intArrayOf(android.R.attr.state_checked),
+                BigTickDrawable(true, boxPx, gapPx, d, leftInsetPx)
+            )
+            states.addState(intArrayOf(), BigTickDrawable(false, boxPx, gapPx, d, leftInsetPx))
+            box.setButtonDrawable(states)
+            box.textSize = 18f
+            box.minHeight = (46 * d).toInt()
+            box.gravity = android.view.Gravity.CENTER_VERTICAL
+            // background first: setting a background resets the padding
+            box.background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#000000"))
+                setStroke((2 * d).toInt(), Color.parseColor("#2F7FD6"))
+                cornerRadius = 12 * d
+            }
+            box.setPadding(0, 0, (12 * d).toInt(), 0)
+            box.layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = (8 * d).toInt() }
+        }
+
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(32, 32, 32, 32)
+            // tighter top/bottom so more of the log fits on screen
+            setPadding(32, 12, 32, 12)
             setBackgroundColor(bgColor())
         }
 
@@ -5276,14 +5425,14 @@ class MainActivity : AppCompatActivity() {
             text = "Execution Log"
             textSize = 24f
             setTextColor(Color.WHITE)
-            setPadding(0, 0, 0, 8)
+            setPadding(0, 0, 0, 4)
         }
 
         val logText = TextView(this).apply {
             typeface = android.graphics.Typeface.MONOSPACE
-            textSize = 12f
+            textSize = 11f
             setTextColor(Color.WHITE)
-            setPadding(16, 16, 16, 16)
+            setPadding(10, 8, 10, 8)
             // Long-press to select and drag handles to extend the
             // selection, then use the system "Copy" action - lets you
             // grab one line (or a few) instead of the whole log.
@@ -5296,9 +5445,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         val autoScrollBox = CheckBox(this).apply {
-            text = "Auto-scroll"
+            text = iconLabel(this, "autoscroll", "Auto-scroll", 26)
             setTextColor(Color.WHITE)
             isChecked = autoScroll
+            styleTickRow(this)
         }
 
         fun levelColor(level: AppLog.Level): Int {
@@ -5309,9 +5459,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun appendEntries(entries: List<AppLog.Entry>) {
-            if (entries.isEmpty()) return
+        // Speed: only the newest lines are drawn (a very long log made the
+        // screen slow to open and the ticks slow to react), and the text is
+        // built off the main thread so the screen and the ticks stay quick.
+        // Copy Log still copies everything.
+        val maxShownLines = 500
+        var rebuildToken = 0
+        var appendedSinceRebuild = 0
+        var polling = false
 
+        fun buildSpanned(entries: List<AppLog.Entry>): android.text.SpannableStringBuilder {
             val builder = android.text.SpannableStringBuilder()
 
             for (entry in entries) {
@@ -5328,36 +5485,80 @@ class MainActivity : AppCompatActivity() {
                 builder.append("\n")
             }
 
-            logText.append(builder)
+            return builder
         }
 
-        // Draws the whole log again (first draw, filter change, Clear Log).
-        fun rebuild() {
-            val snapshot = AppLog.snapshot()
+        // Draws the newest lines again (first draw, filter change, Clear Log).
+        fun rebuild(pullFirst: Boolean = false) {
+            val token = ++rebuildToken
+            val levels = shownLevels.toSet()
 
-            lastShownId = snapshot.lastOrNull()?.id ?: 0L
+            Thread {
+                try {
+                    if (pullFirst) AppLog.pullEngineLog()
 
-            logText.text = ""
-            appendEntries(snapshot.filter { shownLevels.contains(it.level) })
+                    val snapshot = AppLog.snapshot()
+                    val newestId = snapshot.lastOrNull()?.id ?: 0L
+                    val text = buildSpanned(
+                        snapshot.filter { levels.contains(it.level) }.takeLast(maxShownLines)
+                    )
+
+                    runOnUiThread {
+                        if (token == rebuildToken && isLogScreenActive) {
+                            lastShownId = newestId
+                            appendedSinceRebuild = 0
+                            logText.text = text
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // keep the screen alive
+                }
+            }.start()
         }
 
         // Adds the entries written since the last check.
         fun poll() {
-            AppLog.pullEngineLog()
+            if (polling) return
+            polling = true
 
-            val fresh = AppLog.snapshot().filter { it.id > lastShownId }
+            val token = rebuildToken
+            val levels = shownLevels.toSet()
+            val after = lastShownId
 
-            if (fresh.isEmpty()) return
+            Thread {
+                try {
+                    AppLog.pullEngineLog()
 
-            lastShownId = fresh.last().id
+                    val fresh = AppLog.snapshot().filter { it.id > after }
 
-            // a screen left open for hours keeps growing, start over when huge
-            if (logText.text.length > 400_000) {
-                rebuild()
-                return
-            }
+                    if (fresh.isNotEmpty()) {
+                        val newestId = fresh.last().id
+                        val shown = fresh.filter { levels.contains(it.level) }
+                        val text = buildSpanned(shown)
+                        val shownCount = shown.size
 
-            appendEntries(fresh.filter { shownLevels.contains(it.level) })
+                        runOnUiThread {
+                            if (token == rebuildToken && isLogScreenActive) {
+                                lastShownId = newestId
+                                appendedSinceRebuild += shownCount
+
+                                // a screen left open for hours keeps growing,
+                                // start over once as many entries were added
+                                // as the screen holds
+                                if (appendedSinceRebuild > maxShownLines) {
+                                    rebuild()
+                                } else if (text.isNotEmpty()) {
+                                    logText.append(text)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // keep the screen alive
+                } finally {
+                    polling = false
+                }
+            }.start()
         }
 
         // Auto-scroll: after every layout jump to the newest line.
@@ -5378,11 +5579,12 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        fun makeLevelBox(label: String, level: AppLog.Level): CheckBox {
+        fun makeLevelBox(label: String, level: AppLog.Level, icon: String): CheckBox {
             return CheckBox(this).apply {
-                text = label
+                text = iconLabel(this, icon, label, 26)
                 setTextColor(levelColor(level))
                 isChecked = shownLevels.contains(level)
+                styleTickRow(this)
 
                 setOnCheckedChangeListener { _, checked ->
                     if (checked) {
@@ -5400,19 +5602,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val filterRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        filterRow.addView(makeLevelBox("INFO", AppLog.Level.INFO))
-        filterRow.addView(makeLevelBox("WARNING", AppLog.Level.WARNING))
-        filterRow.addView(makeLevelBox("ERROR", AppLog.Level.ERROR))
+        val infoBox = makeLevelBox("INFO", AppLog.Level.INFO, "general")
+        val warningBox = makeLevelBox("WARNING", AppLog.Level.WARNING, "warning")
+        val errorBox = makeLevelBox("ERROR", AppLog.Level.ERROR, "logerror")
 
         val buttonRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
 
-        fun rowButton(label: String, onClick: () -> Unit): Button {
+        fun rowButton(label: String, icon: String? = null, onClick: () -> Unit): Button {
             return Button(this).apply {
                 text = label
                 layoutParams = LinearLayout.LayoutParams(
@@ -5421,19 +5619,22 @@ class MainActivity : AppCompatActivity() {
                     1f
                 )
                 setOnClickListener { onClick() }
+                if (icon != null) TabIcons.apply(this, icon, 26, 8)
             }
         }
 
         buttonRow.addView(
-            rowButton("Clear Log") {
-                AppLog.clear()
-                AppLog.info("Execution log cleared")
-                rebuild()
+            rowButton("Clear Log", "trashred") {
+                confirmClearLog {
+                    AppLog.clear()
+                    AppLog.info("Execution log cleared")
+                    rebuild()
+                }
             }
         )
 
         buttonRow.addView(
-            rowButton("Copy Log") {
+            rowButton("Copy Log", "copy") {
                 val lines = AppLog.snapshot()
                     .filter { shownLevels.contains(it.level) }
                     .map { AppLog.formatLine(it) }
@@ -5463,7 +5664,9 @@ class MainActivity : AppCompatActivity() {
         )
 
         root.addView(title)
-        root.addView(filterRow)
+        root.addView(infoBox)
+        root.addView(warningBox)
+        root.addView(errorBox)
         root.addView(autoScrollBox)
         root.addView(buttonRow)
 
@@ -5478,11 +5681,11 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
 
-        AppLog.pullEngineLog()
-        rebuild()
-
-        // New lines appear while the screen is open.
+        // New lines appear while the screen is open. The screen shows at once;
+        // the log text is filled in a moment later.
         isLogScreenActive = true
+        logText.text = "Loading log..."
+        rebuild(pullFirst = true)
 
         val runnable = object : Runnable {
             override fun run() {
@@ -11694,14 +11897,14 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     // detail tabs are heavier: every third round (3 s) -
-                    // except Peers, Files, Trackers, General and Statistics,
+                    // except Peers, Files, Trackers, General, Statistics and Swarm,
                     // which the user wants live at 1 s (peer connections and
                     // speeds, per-file progress, the running time lines).
                     uiTick++
 
                     if (currentDetailsTab == "Peers" || currentDetailsTab == "Files" ||
                         currentDetailsTab == "Trackers" || currentDetailsTab == "General" ||
-                        currentDetailsTab == "Statistics"
+                        currentDetailsTab == "Statistics" || currentDetailsTab == "Swarm"
                     ) {
                         updateActiveDetailsTab()
                     } else if (uiTick % 3 == 0) {
@@ -11874,8 +12077,87 @@ class MainActivity : AppCompatActivity() {
         }
 
         if (::speedGraphView.isInitialized) {
-            speedGraphView.setData(downloadSpeedHistory, uploadSpeedHistory)
+            refreshSpeedGraph(downloadKb, uploadKb)
         }
+    }
+
+    // ---- speed graph Period choice (1 minute ... 24 hours) ----
+    private val speedGraphPeriods = listOf(
+        "1 Minute" to 60,
+        "5 Minutes" to 300,
+        "30 Minutes" to 1800,
+        "3 Hours" to 10800,
+        "6 Hours" to 21600,
+        "12 Hours" to 43200,
+        "24 Hours" to 86400
+    )
+    private var speedGraphPeriodSec = 60
+    private var speedGraphLastDown = 0
+    private var speedGraphLastUp = 0
+
+    private fun speedGraphPeriodLabel(sec: Int): String =
+        speedGraphPeriods.firstOrNull { it.second == sec }?.first ?: "1 Minute"
+
+    private fun refreshSpeedGraph(liveDown: Int = speedGraphLastDown, liveUp: Int = speedGraphLastUp) {
+        speedGraphLastDown = liveDown
+        speedGraphLastUp = liveUp
+        if (!::speedGraphView.isInitialized) return
+        val snap = try {
+            SpeedHistory.snapshot(applicationContext, speedGraphPeriodSec, 240)
+        } catch (_: Throwable) {
+            null
+        }
+        if (snap == null) {
+            speedGraphView.setData(downloadSpeedHistory, uploadSpeedHistory, liveDown, liveUp)
+        } else {
+            speedGraphView.setData(snap.first.toList(), snap.second.toList(), liveDown, liveUp)
+        }
+    }
+
+    private fun showSpeedPeriodPopup(anchor: TextView) {
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#2D2D2D"))
+                setStroke((3 * d).toInt(), Color.BLACK)
+                cornerRadius = 0f
+            }
+        }
+        val popup = android.widget.PopupWindow(
+            box,
+            (190 * d).toInt(),
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
+            true
+        )
+        popup.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        popup.elevation = 12 * d
+        for ((label, sec) in speedGraphPeriods) {
+            val selected = sec == speedGraphPeriodSec
+            val item = TextView(this).apply {
+                text = label
+                textSize = 18f
+                setTextColor(Color.WHITE)
+                if (selected) {
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    setBackgroundColor(Color.parseColor("#2F7FD6"))
+                }
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                minHeight = (50 * d).toInt()
+                setPadding((18 * d).toInt(), 0, (18 * d).toInt(), 0)
+                setOnClickListener {
+                    speedGraphPeriodSec = sec
+                    getSharedPreferences("speed_graph", MODE_PRIVATE)
+                        .edit().putInt("period_sec", sec).apply()
+                    anchor.text = label + "  \u25BE"
+                    refreshSpeedGraph()
+                    popup.dismiss()
+                }
+            }
+            box.addView(item)
+        }
+        popup.showAsDropDown(anchor)
     }
 
     // The old block-character sparkline (▁▂▃▄▅▆▇█, built by a removed
@@ -12114,6 +12396,18 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 card.addView(checkBox)
+
+                // Tap anywhere on the card to tick or untick it (the small
+                // box is no longer the only target).
+                val pressedSelectCard = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(Color.parseColor("#44FFFFFF"))
+                    cornerRadius = 22f
+                }
+                card.foreground = android.graphics.drawable.StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_pressed), pressedSelectCard)
+                    addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                }
+                card.setOnClickListener { checkBox.isChecked = !checkBox.isChecked }
             } else {
                 // The whole card lightens while it is pressed, so a tap on a
                 // torrent is visibly acknowledged (every theme).
@@ -15271,6 +15565,85 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
+    // "Do you really want to clear the log?" - same big stacked look as the
+    // Shut down box: Cancel on top, the black line, then Clear log below.
+    private fun confirmClearLog(onConfirm: () -> Unit) {
+        val d = resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(6), dp(22), dp(18))
+            clipToPadding = false
+            clipChildren = false
+        }
+        content.addView(TextView(this).apply {
+            text = "Every line in the log will be deleted from this phone. This can't be undone."
+            textSize = 17f
+            setTextColor(Color.WHITE)
+        })
+
+        val dialog = android.app.AlertDialog.Builder(this)
+            .setTitle("Do you really want to clear the log?")
+            .setView(content)
+            .create()
+
+        fun bigButton(label: String, icon: String, fill: Int, stroke: Int, onClick: () -> Unit): TextView =
+            TextView(this).apply {
+                text = label.uppercase()
+                textSize = 19f
+                typeface = android.graphics.Typeface.DEFAULT_BOLD
+                letterSpacing = 0.08f
+                setTextColor(Color.WHITE)
+                gravity = android.view.Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(16), 0, dp(16), 0)
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(fill)
+                    setStroke(dp(2), stroke)
+                    cornerRadius = dp(14).toFloat()
+                }
+                setOnClickListener { onClick() }
+                TabIcons.apply(this, icon, 38, 14)
+            }
+
+        val cancelBtn = bigButton(
+            "Cancel", "selectnone", Color.rgb(13, 71, 161), Color.rgb(79, 209, 197)
+        ) {
+            dialog.dismiss()
+        }
+        val clearBtn = bigButton(
+            "Clear log", "trashred", Color.rgb(90, 29, 32), Color.rgb(255, 90, 95)
+        ) {
+            dialog.dismiss()
+            onConfirm()
+        }
+
+        content.addView(
+            cancelBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)).apply {
+                topMargin = dp(20)
+            }
+        )
+        content.addView(
+            android.view.View(this).apply { setBackgroundColor(Color.BLACK) },
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(3)).apply {
+                topMargin = dp(15)
+                leftMargin = -dp(22)
+                rightMargin = -dp(22)
+            }
+        )
+        content.addView(
+            clearBtn,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60)).apply {
+                topMargin = dp(15)
+            }
+        )
+
+        dialog.show()
+    }
+
     // Saves every torrent's resume data, turns off the Web UI, stops the
     // service (which removes the notification) and ends the process so the
     // engine really stops. Everything is restored the next time the app opens.
@@ -15712,4 +16085,64 @@ private class IconDialogBuilder(context: android.content.Context) :
         }
         return dialog
     }
+}
+
+
+// Big tick box used by the Execution Log rows: a rounded teal box with a
+// check mark when ticked, an empty outlined box when not. The extra width
+// after the box is the gap before the icon and label.
+private class BigTickDrawable(
+    private val checked: Boolean,
+    private val boxPx: Int,
+    private val gapPx: Int,
+    private val density: Float,
+    private val leftInsetPx: Int = 0
+) : android.graphics.drawable.Drawable() {
+
+    private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        style = android.graphics.Paint.Style.STROKE
+    }
+    private val rect = android.graphics.RectF()
+    private val path = android.graphics.Path()
+
+    override fun getIntrinsicWidth(): Int = leftInsetPx + boxPx + gapPx
+    override fun getIntrinsicHeight(): Int = boxPx
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        val b = bounds
+        val left = (b.left + leftInsetPx).toFloat()
+        val top = b.top + (b.height() - boxPx) / 2f
+        val size = boxPx.toFloat()
+        val radius = 5f * density
+
+        if (checked) {
+            rect.set(left, top, left + size, top + size)
+            fillPaint.color = Color.parseColor("#4FD1C5")
+            canvas.drawRoundRect(rect, radius, radius, fillPaint)
+
+            path.reset()
+            path.moveTo(left + size * 0.22f, top + size * 0.53f)
+            path.lineTo(left + size * 0.43f, top + size * 0.73f)
+            path.lineTo(left + size * 0.79f, top + size * 0.30f)
+            strokePaint.color = Color.parseColor("#0D47A1")
+            strokePaint.strokeWidth = 3.5f * density
+            strokePaint.strokeCap = android.graphics.Paint.Cap.ROUND
+            strokePaint.strokeJoin = android.graphics.Paint.Join.ROUND
+            canvas.drawPath(path, strokePaint)
+        } else {
+            val inset = 1.5f * density
+            rect.set(left + inset, top + inset, left + size - inset, top + size - inset)
+            fillPaint.color = Color.parseColor("#0B2F73")
+            canvas.drawRoundRect(rect, radius, radius, fillPaint)
+            strokePaint.color = Color.parseColor("#4FD1C5")
+            strokePaint.strokeWidth = 2.5f * density
+            canvas.drawRoundRect(rect, radius, radius, strokePaint)
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
 }

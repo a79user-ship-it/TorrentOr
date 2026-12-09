@@ -115,6 +115,7 @@ class TorrentService : Service() {
         restoreSavedTorrents()
         startUpdates()
         startNotifierLoop()
+        startSpeedRecorder()
         startResumeSaver()
         startNetworkWatcher()
 
@@ -136,6 +137,11 @@ class TorrentService : Service() {
         try {
             resumeSaver?.shutdownNow()
             TorrentNative.saveResumeData(2500)
+        } catch (_: Throwable) {
+        }
+
+        try {
+            SpeedHistory.saveNow(applicationContext)
         } catch (_: Throwable) {
         }
 
@@ -2314,6 +2320,26 @@ class TorrentService : Service() {
             override fun run() {
                 notifier.poll()
                 handler.postDelayed(this, 1000L)
+            }
+        })
+    }
+
+    // Records the total download/upload speed every second for the
+    // speed graph's Period choice. It runs in the service, so the history
+    // keeps filling while the app screen is closed or in the background.
+    private fun startSpeedRecorder() {
+        handler.post(object : Runnable {
+            override fun run() {
+                try {
+                    val status = TorrentNative.getDetailedStatus()
+                    val speeds = SpeedHistory.parseSpeedsKb(status)
+                    SpeedHistory.record(applicationContext, speeds.first, speeds.second)
+                } catch (_: Throwable) {
+                }
+                // Next sample just after the next whole second, so every
+                // 1-second slot of the history gets exactly one sample.
+                val wait = 1000L - (System.currentTimeMillis() % 1000L) + 40L
+                handler.postDelayed(this, wait)
             }
         })
     }

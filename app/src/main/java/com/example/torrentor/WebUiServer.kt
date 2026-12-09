@@ -354,6 +354,10 @@ object WebUiServer {
 
     // ---------------------------------------------------------- request handling
 
+    private val handshakeLogLock = Any()
+    private var handshakeFailCount = 0
+    private var lastHandshakeLogMs = 0L
+
     private fun handleClient(context: Context, client: Socket) {
         client.soTimeout = 20000
 
@@ -367,10 +371,25 @@ object WebUiServer {
             try {
                 client.startHandshake()
             } catch (e: Throwable) {
-                AppLog.error(
-                    "Web UI: HTTPS handshake failed (${e.javaClass.simpleName}: " +
-                            "${e.message ?: "no message"})"
-                )
+                // A browser that does not trust the certificate opens several
+                // connections at once and every one fails. Log the first one
+                // in full, then at most one note a minute with a count, so
+                // the Execution Log is not flooded.
+                var note: String? = null
+                synchronized(handshakeLogLock) {
+                    handshakeFailCount++
+                    val now = System.currentTimeMillis()
+                    if (now - lastHandshakeLogMs > 60_000L) {
+                        val count = handshakeFailCount
+                        handshakeFailCount = 0
+                        lastHandshakeLogMs = now
+                        note = "Web UI: HTTPS handshake failed (${e.javaClass.simpleName}: " +
+                                "${e.message ?: "no message"})" +
+                                (if (count > 1) " - $count failed handshakes since the last note, " +
+                                        "usually a browser that does not trust the certificate" else "")
+                    }
+                }
+                note?.let { AppLog.error(it) }
                 return
             }
         }
@@ -440,6 +459,11 @@ object WebUiServer {
 
                 method == "GET" && path == "/api/release_notes" ->
                     handleReleaseNotes(context, output)
+
+                // Speed graph history for the Period choice (same recorded
+                // history the app's own graph uses).
+                method == "GET" && path == "/api/speed_history" ->
+                    handleSpeedHistory(context, parseQueryParam(query, "period"), output)
 
                 method == "POST" && path == "/api/torrent_file_rename" ->
                     handleFileRename(String(bodyBytes, StandardCharsets.UTF_8), output)
@@ -2878,6 +2902,21 @@ object WebUiServer {
         sendJson(output, json)
     }
 
+    private fun handleSpeedHistory(context: Context, periodParam: String?, output: OutputStream) {
+        val allowed = intArrayOf(60, 300, 1800, 10800, 21600, 43200, 86400)
+        val requested = periodParam?.toIntOrNull() ?: 60
+        val period = if (allowed.contains(requested)) requested else 60
+        val json = try {
+            val snap = SpeedHistory.snapshot(context.applicationContext, period, 240)
+            "{\"ok\":true,\"period\":" + period +
+                ",\"down\":[" + snap.first.joinToString(",") +
+                "],\"up\":[" + snap.second.joinToString(",") + "]}"
+        } catch (e: Throwable) {
+            "{\"ok\":false}"
+        }
+        sendJson(output, json)
+    }
+
     private fun handleCheckUpdate(context: Context, output: OutputStream) {
         val json = try {
             UpdateChecker.checkForWeb(context.applicationContext)
@@ -4293,6 +4332,9 @@ object WebUiServer {
   input::placeholder { color: var(--text-dim); }
   input[type=file] { color: var(--text); flex: 1; min-width: 200px; }
   input[type=checkbox] { accent-color: var(--accent); }
+  #logTickRows input[type=checkbox] { -webkit-appearance: none; appearance: none; border-radius: 6px; border: 2px solid #4FD1C5; background: #0B2F73; position: relative; cursor: pointer; }
+  #logTickRows input[type=checkbox]:checked { background: #4FD1C5; }
+  #logTickRows input[type=checkbox]:checked::after { content: ''; position: absolute; left: 31%; top: 8%; width: 26%; height: 54%; border: solid #0D47A1; border-width: 0 3.5px 3.5px 0; transform: rotate(45deg); }
   button {
     padding: 10px 15px;
     border-radius: 12px;
@@ -4310,7 +4352,7 @@ object WebUiServer {
   .rowIcon .ico { width: 18px; height: 18px; margin: 0; }
   .nIco { display: inline-flex; align-items: center; vertical-align: middle; margin: 0 6px 0 4px; }
   .nIco .ico { width: 20px; height: 20px; }
-  button:hover { background: var(--accent-soft-hover); }
+  @media (hover: hover) { button:hover { background: var(--accent-soft-hover); } }
   button:active { transform: scale(0.97); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button.secondary {
@@ -4318,10 +4360,19 @@ object WebUiServer {
     color: var(--text);
     border-color: var(--border);
   }
-  button.secondary:hover { background: rgba(255, 255, 255, 0.12); border-color: var(--border-strong); }
+  @media (hover: hover) { button.secondary:hover { background: rgba(255, 255, 255, 0.12); border-color: var(--border-strong); } }
   button.danger { background: var(--danger-soft); color: var(--danger); }
-  button.danger:hover { background: var(--danger-soft-hover); }
+  @media (hover: hover) { button.danger:hover { background: var(--danger-soft-hover); } }
   button:disabled { opacity: 0.45; cursor: not-allowed; }
+  /* Pressed colour for every tappable thing: a teal tint laid over whatever
+     the element's own colour is (works on black and dark buttons too), red
+     tint for the red buttons, a softer tint on big cards. Set by the
+     press-feedback script near the end of the page. */
+  .pressedNow { box-shadow: inset 0 0 0 999px rgba(79, 209, 197, 0.34) !important; }
+  .pressedNow.pressedDanger { box-shadow: inset 0 0 0 999px rgba(255, 90, 95, 0.34) !important; }
+  .pressedNow.pressedSoft { box-shadow: inset 0 0 0 999px rgba(79, 209, 197, 0.16) !important; }
+  select:active { box-shadow: inset 0 0 0 999px rgba(79, 209, 197, 0.30); }
+  input[type=file]::file-selector-button:active { background: #4FD1C5; color: #0D47A1; }
   .card {
     background: var(--surface);
     border: 1px solid var(--border);
@@ -4331,7 +4382,7 @@ object WebUiServer {
     box-shadow: var(--shadow);
     transition: border-color 0.15s;
   }
-  .card:hover { border-color: var(--border-strong); }
+  @media (hover: hover) { .card:hover { border-color: var(--border-strong); } }
   .name { font-weight: 600; font-size: 15px; margin-bottom: 6px; word-break: break-word; color: var(--text); }
   .meta { font-size: 13px; color: var(--text-dim); margin-bottom: 6px; }
   .bar {
@@ -4514,7 +4565,7 @@ object WebUiServer {
   #trkPanel.open { transform: translateX(0); }
   #trkPanel h2 { font-size: 18px; margin: 0 16px 10px 16px; color: #4FD1C5; }
   .trkRow { display: flex; align-items: center; gap: 10px; padding: 11px 16px; cursor: pointer; font-size: 15px; }
-  .trkRow:hover { background: rgba(255,255,255,0.06); }
+  @media (hover: hover) { .trkRow:hover { background: rgba(255,255,255,0.06); } }
   .trkRow.sel { background: #1F4A52; }
   .trkRow .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .trkRow .ct { color: #9AA4B2; }
@@ -4527,6 +4578,35 @@ object WebUiServer {
   <div id="trkScrim"></div>
   <div id="trkPanel"><h2>Trackers</h2><div id="trkRows"></div></div>
 
+  <!-- Feature: multi-select batch actions - same five operations as the
+       app's own Select Torrents mode (Force Recheck/Reannounce/Pause/
+       Resume/Remove Selected), looping the same single-torrent calls
+       the app itself loops over selectedTorrents. Hidden until Select
+       Torrents is turned on. -->
+  <div class="row" id="selectActionsRow" style="display:none;align-items:center;position:sticky;top:0;z-index:25;">
+    <button class="secondary selBarBtn" id="selCancelBtn" aria-label="Cancel selection" title="Cancel selection">&#10005;</button>
+    <span id="selCount">0 selected</span>
+    <button class="secondary selBarBtn" id="selMoreBtn" aria-label="More actions" title="More actions">&#8943;</button>
+    <button class="secondary selBarBtn selTxt" data-icon="selectall" onclick="selectAllVisibleTorrents()">Select All</button>
+    <button class="secondary selBarBtn selTxt" data-icon="selectnone" onclick="selectNoneTorrents()">Select None</button>
+    <button class="secondary selBarBtn selIco" data-icon="pause" aria-label="Pause selected" title="Pause selected" onclick="batchAction('pause')"></button>
+    <button class="secondary selBarBtn selIco" data-icon="play" aria-label="Resume selected" title="Resume selected" onclick="batchAction('resume')"></button>
+    <div id="selMoreMenu">
+      <button class="secondary" data-icon="recheck" onclick="batchAction('recheck')">Force Recheck Selected</button>
+      <button class="secondary" data-icon="reannounce" onclick="batchAction('reannounce')">Force Reannounce Selected</button>
+      <button class="secondary" data-icon="share" onclick="shareSelectedMagnets()">Share Magnet Link</button>
+      <button class="secondary" id="selMoveBtn" data-icon="move">Move</button>
+      <button class="danger" data-icon="trashred" onclick="batchRemove(false)">Remove Selected</button>
+      <button class="danger" data-icon="trashred" onclick="batchRemove(true)">Remove Selected + Files</button>
+    </div>
+    <div id="selMoveMenu">
+      <button class="secondary" data-icon="movetop" onclick="queueMove('top')">Move To Top</button>
+      <button class="secondary" data-icon="moveup" onclick="queueMove('up')">Move Up</button>
+      <button class="secondary" data-icon="movedown" onclick="queueMove('down')">Move Down</button>
+      <button class="secondary" data-icon="movebottom" onclick="queueMove('bottom')">Move To Bottom</button>
+    </div>
+  </div>
+
   <!-- Feature: the same modern download/upload speed graph as the app's
        main screen (SpeedGraphView) - rounded dark panel, grid, two
        smooth gradient-filled lines - fed by sampling /api/status every
@@ -4535,6 +4615,11 @@ object WebUiServer {
   <div id="speedSummary" class="meta" style="margin-bottom:2px;"></div>
   <div id="freeSpace">Free space: --</div>
   <div id="pauseReason" style="display:none;font-size:14px;color:#FFB300;margin:0 0 8px 0;"></div>
+  <div id="periodRow" style="display:flex;align-items:center;gap:12px;margin:0 0 8px 0;position:relative;">
+    <span style="font-weight:700;font-size:17px;color:var(--text);">Period:</span>
+    <div id="periodBtn" role="button" tabindex="0" aria-haspopup="listbox" style="cursor:pointer;user-select:none;background:#2D2D2D;border:3px solid #000;border-radius:0;color:#fff;font-size:17px;font-weight:700;padding:10px 16px;min-height:26px;">1 Minute &#9662;</div>
+    <div id="periodMenu" role="listbox" style="display:none;position:absolute;left:84px;top:100%;z-index:60;min-width:190px;background:#2D2D2D;border:3px solid #000;border-radius:0;padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,.45);"></div>
+  </div>
   <canvas id="speedGraphCanvas" width="600" height="450" style="width:100%;height:450px;display:block;margin-bottom:12px;"></canvas>
 
   <div class="row">
@@ -4576,6 +4661,13 @@ object WebUiServer {
     <button id="pauseAllBtn" class="secondary">Pause All</button>
     <button id="resumeAllBtn" class="secondary">Resume All</button>
     <button id="selectModeBtn" class="secondary">Select Torrents</button>
+    <button class="secondary mainSelBtn" data-icon="selectall" onclick="selectAllVisibleTorrents()" disabled>Select All</button>
+    <button class="secondary mainSelBtn" data-icon="selectnone" onclick="selectNoneTorrents()" disabled>Select None</button>
+    <button class="secondary mainSelBtn" data-icon="recheck" onclick="batchAction('recheck')" disabled>Force Recheck Selected</button>
+    <button class="secondary mainSelBtn" data-icon="reannounce" onclick="batchAction('reannounce')" disabled>Force Reannounce Selected</button>
+    <button class="secondary mainSelBtn" data-icon="pause" onclick="batchAction('pause')" disabled>Pause Selected</button>
+    <button class="secondary mainSelBtn" data-icon="play" onclick="batchAction('resume')" disabled>Resume Selected</button>
+    <button class="danger mainSelBtn" data-icon="trashred" onclick="batchRemove(false)" disabled>Remove Selected</button>
     <button id="globalStatsBtn" class="secondary">Global Statistics</button>
     <button id="storageBtn" class="secondary">Storage Space</button>
     <button id="portFwdBtn" class="secondary">Port Forwarding Status</button>
@@ -4732,16 +4824,16 @@ object WebUiServer {
       <div class="name">Execution Log</div>
       <button class="secondary" onclick="closeExecutionLog()">Close</button>
     </div>
-    <div class="row">
-      <label class="meta"><input type="checkbox" id="logLevelInfo" checked> INFO</label>
-      <label class="meta"><input type="checkbox" id="logLevelWarning" checked> WARNING</label>
-      <label class="meta"><input type="checkbox" id="logLevelError" checked> ERROR</label>
-      <label class="meta"><input type="checkbox" id="logAutoScroll" checked> Auto-scroll</label>
+    <div id="logTickRows" style="margin:0 0 6px 0;">
+      <label style="display:flex;align-items:center;gap:12px;min-height:46px;padding:0 12px;margin:0 0 8px 0;border:2px solid #2F7FD6;border-radius:12px;background:#000000;font-size:18px;cursor:pointer;"><input type="checkbox" id="logLevelInfo" checked style="width:26px;height:26px;margin:0;flex:none;"> INFO</label>
+      <label style="display:flex;align-items:center;gap:12px;min-height:46px;padding:0 12px;margin:0 0 8px 0;border:2px solid #2F7FD6;border-radius:12px;background:#000000;font-size:18px;cursor:pointer; color:#FFC107;"><input type="checkbox" id="logLevelWarning" checked style="width:26px;height:26px;margin:0;flex:none;"> WARNING</label>
+      <label style="display:flex;align-items:center;gap:12px;min-height:46px;padding:0 12px;margin:0 0 8px 0;border:2px solid #2F7FD6;border-radius:12px;background:#000000;font-size:18px;cursor:pointer; color:#FF5252;"><input type="checkbox" id="logLevelError" checked style="width:26px;height:26px;margin:0;flex:none;"> ERROR</label>
+      <label style="display:flex;align-items:center;gap:12px;min-height:46px;padding:0 12px;margin:0 0 8px 0;border:2px solid #2F7FD6;border-radius:12px;background:#000000;font-size:18px;cursor:pointer;"><input type="checkbox" id="logAutoScroll" checked style="width:26px;height:26px;margin:0;flex:none;"> Auto-scroll</label>
     </div>
     <pre id="executionLogText" style="white-space:pre-wrap;max-height:360px;overflow:auto;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>
     <div class="actions">
-      <button class="secondary" onclick="clearExecutionLog()">Clear Log</button>
-      <button class="secondary" onclick="copyExecutionLog()">Copy Log</button>
+      <button class="secondary" data-icon="trashred" onclick="clearExecutionLog()">Clear Log</button>
+      <button class="secondary" data-icon="copy" onclick="copyExecutionLog()">Copy Log</button>
     </div>
   </div>
 
@@ -4853,34 +4945,6 @@ object WebUiServer {
     <div id="onlineSearchResults"></div>
   </div>
 
-  <!-- Feature: multi-select batch actions - same five operations as the
-       app's own Select Torrents mode (Force Recheck/Reannounce/Pause/
-       Resume/Remove Selected), looping the same single-torrent calls
-       the app itself loops over selectedTorrents. Hidden until Select
-       Torrents is turned on. -->
-  <div class="row" id="selectActionsRow" style="display:none;align-items:center;position:sticky;top:0;z-index:25;">
-    <button class="secondary selBarBtn" id="selCancelBtn" aria-label="Cancel selection" title="Cancel selection">&#10005;</button>
-    <span id="selCount">0 selected</span>
-    <button class="secondary selBarBtn" id="selMoreBtn" aria-label="More actions" title="More actions">&#8943;</button>
-    <button class="secondary selBarBtn selTxt" data-icon="selectall" onclick="selectAllVisibleTorrents()">Select All</button>
-    <button class="secondary selBarBtn selTxt" data-icon="selectnone" onclick="selectNoneTorrents()">Select None</button>
-    <button class="secondary selBarBtn selIco" data-icon="pause" aria-label="Pause selected" title="Pause selected" onclick="batchAction('pause')"></button>
-    <button class="secondary selBarBtn selIco" data-icon="play" aria-label="Resume selected" title="Resume selected" onclick="batchAction('resume')"></button>
-    <div id="selMoreMenu">
-      <button class="secondary" data-icon="recheck" onclick="batchAction('recheck')">Force Recheck Selected</button>
-      <button class="secondary" data-icon="reannounce" onclick="batchAction('reannounce')">Force Reannounce Selected</button>
-      <button class="secondary" data-icon="share" onclick="shareSelectedMagnets()">Share Magnet Link</button>
-      <button class="secondary" id="selMoveBtn" data-icon="move">Move</button>
-      <button class="danger" data-icon="trashred" onclick="batchRemove(false)">Remove Selected</button>
-      <button class="danger" data-icon="trashred" onclick="batchRemove(true)">Remove Selected + Files</button>
-    </div>
-    <div id="selMoveMenu">
-      <button class="secondary" data-icon="movetop" onclick="queueMove('top')">Move To Top</button>
-      <button class="secondary" data-icon="moveup" onclick="queueMove('up')">Move Up</button>
-      <button class="secondary" data-icon="movedown" onclick="queueMove('down')">Move Down</button>
-      <button class="secondary" data-icon="movebottom" onclick="queueMove('bottom')">Move To Bottom</button>
-    </div>
-  </div>
 
   <!-- Feature: "Global Statistics" - same all-time upload/download/
        share ratio the app's own Statistics screen shows (same
@@ -4936,7 +5000,7 @@ object WebUiServer {
   <div class="status" id="statusLine"><span class="metaSpin"></span>Loading...</div>
 
 <script>
-const ICONS = {"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"updatearrow":[["M12 2.5v11",null,"#4FD1C5",2.8],["M7 9l5 5 5-5",null,"#4FD1C5",2.8],["M5 20.2h14",null,"#ECEFF1",4],["M5 20.2h14",null,"#0A2558",2.4],["M5 20.2h8.6",null,"#4FD1C5",2.4]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
+const ICONS = {"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"warning":[["M12 2.5L23 21H1z","#FFC107","#0B2557",1.2],["M12 9.5v6",null,"#3E2723",2.2],["M12 18.2h.01",null,"#3E2723",2.6]],"autoscroll":[["M12 4v14",null,"#66BB6A",3],["M6.5 12.5L12 18l5.5-5.5",null,"#66BB6A",3],["M5 21h14",null,"#B0BEC5",2.4]],"updatearrow":[["M12 2.5v11",null,"#4FD1C5",2.8],["M7 9l5 5 5-5",null,"#4FD1C5",2.8],["M5 20.2h14",null,"#ECEFF1",4],["M5 20.2h14",null,"#0A2558",2.4],["M5 20.2h8.6",null,"#4FD1C5",2.4]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
 const SAVEFOLDER_IMG = 'data:image/png;base64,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';
 function pictureIcon(src) {
   return '<img class="ico" src="' + src + '" alt="" style="width:22px;height:22px;vertical-align:-6px;">';
@@ -5139,8 +5203,17 @@ window.addEventListener('popstate', function() {
     return;
   }
 
-  // Selection mode: Back leaves it (same as the Cancel button).
-  if (selectMode) document.getElementById('selectModeBtn').click();
+  // Selection mode: Back leaves it (same as the Cancel button) - but only
+  // when nothing else is open on top. With Storage, RSS, a torrent's panel
+  // and so on open, Back just closes that screen and the selection (and its
+  // blue bar) is still there when you are back on the list.
+  let otherScreenOpen = openFilesIndex !== null || uploadWasOpen;
+  document.querySelectorAll('.overlayPanel').forEach(function(p) {
+    if (getComputedStyle(p).display !== 'none') otherScreenOpen = true;
+  });
+  const addModalOpen = document.getElementById('addModal');
+  if (addModalOpen && addModalOpen.style.display === 'flex') otherScreenOpen = true;
+  if (selectMode && !otherScreenOpen) document.getElementById('selectModeBtn').click();
 
   // The small Add window sits on top of everything: close it first.
   const addModalEl = document.getElementById('addModal');
@@ -5197,10 +5270,12 @@ function updateStatusBar(data) {
     '<span class="sbSep">|</span><span>seeds: ' + seeds + ' <span style="color:#8000FF;">&#9679;</span> peers: ' + peers + '</span>';
 }
 
+let refreshOk = true;
 async function refresh() {
   try {
     const res = await api('/api/status');
     const data = await res.json();
+    refreshOk = true;
     // The app was updated while this page stayed open: load the new page.
     if (data.appBuild) {
       if (!window.__appBuild) {
@@ -5228,6 +5303,7 @@ async function refresh() {
   } catch (e) {
     // Already reported above, or a transient network hiccup - leave the
     // list as it was rather than flashing it empty.
+    refreshOk = false;
   }
 
   refreshFilesPanelProgress();
@@ -5264,13 +5340,38 @@ function parseSpeedToKb(speedStr) {
   return speedUnitToKb(parseFloat(match[1]), match[2]);
 }
 
+// Exact speed in bytes per second from a text like "500 B/s" or "12.5 KB/s",
+// for the title line (so speeds below 1 KB/s still show, like the app).
+function parseSpeedToBytes(speedStr) {
+  const match = /([\d.]+)\s*(B|KB|MB|GB|TB)\/s/.exec(speedStr || '');
+  if (!match) return 0;
+  const mult = { B: 1, KB: 1024, MB: 1048576, GB: 1073741824, TB: 1099511627776 };
+  return parseFloat(match[1]) * (mult[match[2]] || 0);
+}
+
+// Same wording as the app's title bar: "0 B/s", "500 B/s", "12 KB/s", "1.5 MB/s".
+function formatTitleSpeed(bytes) {
+  const b = Math.max(0, Math.round(bytes));
+  if (b <= 0) return '0 B/s';
+  if (b < 1024) return b + ' B/s';
+  const kb = Math.floor(b / 1024);
+  if (kb < 1024) return kb + ' KB/s';
+  if (kb < 1024 * 1024) return (kb / 1024).toFixed(1) + ' MB/s';
+  if (kb < 1024 * 1024 * 1024) return (kb / 1024 / 1024).toFixed(2) + ' GB/s';
+  return (kb / 1024 / 1024 / 1024).toFixed(2) + ' TB/s';
+}
+
 function sampleGlobalSpeed(torrents) {
   let totalDown = 0;
   let totalUp = 0;
+  let totalDownBytes = 0;
+  let totalUpBytes = 0;
 
   torrents.forEach(function(t) {
     totalDown += parseSpeedToKb(t.downSpeed);
     totalUp += parseSpeedToKb(t.upSpeed);
+    totalDownBytes += parseSpeedToBytes(t.downSpeed);
+    totalUpBytes += parseSpeedToBytes(t.upSpeed);
   });
 
   downloadSpeedHistory.push(Math.max(0, Math.round(totalDown)));
@@ -5281,20 +5382,114 @@ function sampleGlobalSpeed(torrents) {
 
   const summaryEl = document.getElementById('speedSummary');
   if (summaryEl) {
-    const latestDown = downloadSpeedHistory[downloadSpeedHistory.length - 1] || 0;
-    const latestUp = uploadSpeedHistory[uploadSpeedHistory.length - 1] || 0;
     summaryEl.innerHTML =
-      '<span style="color:#8BC34A;">&darr; ' + latestDown + ' KB/s</span>' +
-      '&nbsp;&nbsp;&nbsp;<span style="color:#42A5F5;">&uarr; ' + latestUp + ' KB/s</span>';
+      '<span style="color:#8BC34A;">[D: ' + formatTitleSpeed(totalDownBytes) + ',</span>' +
+      '&nbsp;<span style="color:#42A5F5;">U: ' + formatTitleSpeed(totalUpBytes) + ']</span>';
   }
 
-  const lastD = downloadSpeedHistory[downloadSpeedHistory.length - 1] || 0;
-  const lastU = uploadSpeedHistory[uploadSpeedHistory.length - 1] || 0;
-  drawLineAreaGraph('speedGraphCanvas', downloadSpeedHistory, uploadSpeedHistory, '#8BC34A', '#42A5F5', {
-    downNum: speedNumberText(lastD), downUnit: speedUnitText(lastD),
-    upNum: speedNumberText(lastU), upUnit: speedUnitText(lastU)
+  speedLiveDown = downloadSpeedHistory[downloadSpeedHistory.length - 1] || 0;
+  speedLiveUp = uploadSpeedHistory[uploadSpeedHistory.length - 1] || 0;
+  redrawSpeedGraph();
+  if (Date.now() - speedHistFetchedAt > 900) fetchSpeedHistory();
+}
+
+// ---- Period choice (1 minute ... 24 hours), like the app and qBittorrent ----
+const SPEED_PERIODS = [['1 Minute', 60], ['5 Minutes', 300], ['30 Minutes', 1800], ['3 Hours', 10800], ['6 Hours', 21600], ['12 Hours', 43200], ['24 Hours', 86400]];
+let speedPeriodSec = 60;
+try {
+  const savedPeriod = parseInt(localStorage.getItem('speedPeriodSec') || '60', 10);
+  if (SPEED_PERIODS.some(function(p) { return p[1] === savedPeriod; })) speedPeriodSec = savedPeriod;
+} catch (e) {}
+let speedHistDown = null;
+let speedHistUp = null;
+let speedHistFetchedAt = 0;
+let speedHistFetching = false;
+let speedLiveDown = 0;
+let speedLiveUp = 0;
+
+function redrawSpeedGraph() {
+  const d = speedHistDown || downloadSpeedHistory;
+  const u = speedHistUp || uploadSpeedHistory;
+  drawLineAreaGraph('speedGraphCanvas', d, u, '#8BC34A', '#42A5F5', {
+    downNum: speedNumberText(speedLiveDown), downUnit: speedUnitText(speedLiveDown),
+    upNum: speedNumberText(speedLiveUp), upUnit: speedUnitText(speedLiveUp)
   });
 }
+
+async function fetchSpeedHistory() {
+  if (speedHistFetching) return;
+  speedHistFetching = true;
+  const asked = speedPeriodSec;
+  try {
+    const res = await api('/api/speed_history?period=' + asked);
+    const data = await res.json();
+    if (data && data.ok && asked === speedPeriodSec) {
+      speedHistDown = data.down;
+      speedHistUp = data.up;
+      speedHistFetchedAt = Date.now();
+      redrawSpeedGraph();
+    }
+  } catch (e) {
+  } finally {
+    speedHistFetching = false;
+  }
+}
+
+function setupPeriodMenu() {
+  const btn = document.getElementById('periodBtn');
+  const menu = document.getElementById('periodMenu');
+  if (!btn || !menu) return;
+
+  function labelFor(sec) {
+    for (let i = 0; i < SPEED_PERIODS.length; i++) {
+      if (SPEED_PERIODS[i][1] === sec) return SPEED_PERIODS[i][0];
+    }
+    return '1 Minute';
+  }
+
+  function paintButton() {
+    btn.innerHTML = labelFor(speedPeriodSec) + ' &#9662;';
+  }
+
+  function buildMenu() {
+    menu.innerHTML = '';
+    SPEED_PERIODS.forEach(function(p) {
+      const item = document.createElement('div');
+      item.setAttribute('role', 'option');
+      item.textContent = p[0];
+      const selected = p[1] === speedPeriodSec;
+      item.style.cssText = 'cursor:pointer;color:#fff;font-size:18px;padding:13px 18px;' +
+        (selected ? 'background:#2F7FD6;font-weight:700;' : '');
+      item.addEventListener('click', function(ev) {
+        ev.stopPropagation();
+        speedPeriodSec = p[1];
+        try { localStorage.setItem('speedPeriodSec', String(p[1])); } catch (e) {}
+        speedHistDown = null;
+        speedHistUp = null;
+        speedHistFetchedAt = 0;
+        paintButton();
+        menu.style.display = 'none';
+        redrawSpeedGraph();
+        fetchSpeedHistory();
+      });
+      menu.appendChild(item);
+    });
+  }
+
+  btn.addEventListener('click', function(ev) {
+    ev.stopPropagation();
+    if (menu.style.display === 'none') {
+      buildMenu();
+      menu.style.display = 'block';
+    } else {
+      menu.style.display = 'none';
+    }
+  });
+  document.addEventListener('click', function() { menu.style.display = 'none'; });
+  paintButton();
+  fetchSpeedHistory();
+}
+setupPeriodMenu();
 
 // Speeds are KB/s here. Show the unit that fits (steps of 1024), like the app.
 function speedNumberText(kb) {
@@ -5863,8 +6058,13 @@ setInterval(function() {
 }, 1000);
 fetchTrackerHosts();
 
+function syncMainSelButtons() {
+  document.querySelectorAll('.mainSelBtn').forEach(function(b) { b.disabled = !selectMode; });
+}
+
 function render(torrents) {
   lastTorrents = torrents;
+  syncMainSelButtons();
   // Don't rebuild the cards in the middle of a long-press, or the touch
   // events would be lost with the old card (see enterSelectModeWith below).
   if (longPressActive) return;
@@ -5945,6 +6145,8 @@ async function doRemove(index, deleteFiles) {
 
 function toggleTorrentSelected(index, checked) {
   if (checked) selectedTorrents.add(index); else selectedTorrents.delete(index);
+  const cnt = document.getElementById('selCount');
+  if (cnt) cnt.textContent = selectedTorrents.size + ' selected';
 }
 
 // Feature: Select All / Select None, same as the app's own Select All /
@@ -6012,7 +6214,20 @@ function enterSelectModeWith(index) {
   // Tapping the card itself (not a button, link or the select box) opens
   // that torrent's panel, the same one the Files button opens.
   listEl.addEventListener('click', function(e) {
-    if (selectMode) return;
+    if (selectMode) {
+      // Selecting: a tap anywhere on the card ticks or unticks it.
+      if (e.target.closest('button, a, input, label, video, audio, select, textarea')) return;
+      const selTxt = window.getSelection ? String(window.getSelection()) : '';
+      if (selTxt) return;
+      const selCard = e.target.closest('.card[data-tindex]');
+      if (!selCard) return;
+      const selBox = selCard.querySelector('.selectCheck');
+      if (selBox) {
+        selBox.checked = !selBox.checked;
+        toggleTorrentSelected(Number(selCard.dataset.tindex), selBox.checked);
+      }
+      return;
+    }
     if (e.target.closest('button, a, input, label, video, audio, select, textarea')) return;
     const sel = window.getSelection ? String(window.getSelection()) : '';
     if (sel) return;
@@ -6399,6 +6614,23 @@ async function applyStorageThreshold() {
 // checkboxes, Clear Log and Copy Log. Refreshed every second alongside
 // everything else while the panel is open, same as Global Statistics.
 let executionLogOpen = false;
+let lastExecutionLogText = null;
+
+// Icons next to the INFO / WARNING / ERROR / Auto-scroll ticks, like the app.
+(function() {
+  const icons = { logLevelInfo: 'general', logLevelWarning: 'warning', logLevelError: 'selectnone', logAutoScroll: 'autoscroll' };
+  Object.keys(icons).forEach(function(id) {
+    const box = document.getElementById(id);
+    if (!box || !box.parentNode) return;
+    const span = document.createElement('span');
+    span.innerHTML = (id === 'logLevelError')
+      ? '<img alt="" style="width:26px;height:26px;flex:none;display:block;" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAANKUlEQVR42s1ba2wc13X+zr13Znd2SVFhRMlwHMtJBLgm5dqNFCVNETRp3R9BkqI2nAZOUjdOHBWp3bjv/HGruknQoujDqZMGsILaTZMWfaB21SA1YAdy0aJuI0umLZGyLMmSSDrUy5RI7szsPO45/XFnyRUlkst9EB1gfnB5d+89557znTehS48ABEATkC98qBTiG254B9Vq7yabvJtZRoTlJli7WQj9kmU+REDGSwlSE1IXlFKn4elx5fmHeGDwUHDq1AkwN+9jAFgCpBvnpi4RrgiwDaLTjX27JEk+Kjn/rAhv91k2KHFEsDgOMQApdicBVME93fhdpZAQ1aD0uPL0D2y573vB+fMvEJEU+2oA3CkjqEPidYPwy8PDg5Uzp+7hPP+MtnanEQYESABkBCF32AbDiJbsLY4QWfwTZASqVJzSKoXceKMqKH/bu3HoOzR64sLSM6wbA4oLAwF86bbbNganjj9A9eQLvuW3QQQhQeAOpa5F7Br2aTCFIdAVgEgRUm3OoVJ+PNn6rsc2jI5eaGIq95wBCxxXCvHG/vt0FP6+l9mbMhEkBEvuIAo9eMQRyJ7A+ERIS/6PuNr3leDNS98EM/YD5kPNGNRtBghgCMjjoaF36drcY16WfThnRkLICxUmrMNTSIb1BcbTCmmptD8ZHHpww8TE+FpVgtYKdPPV8idKafpXHvNgDb298ZYYIbBVwGSembfV6heDmbknBaIKjJWOGdCsX7Gnv1wWfjgVQQpYtQjabaDPkq2lfTBnwBqBLmuFeqn050GU/JYwU0Hgij+sWiJeRCJDT5TZPhyJ2BSQtojXGjDGEW8FyIvXivvMGLdmjY8CtCVIZDkv1+u/GZfMPxzcvds00bB2CWiIPUQ4Kpm/r1j7iQjIBPCondsWgdimTYMSqFx2e9VjIE4Xror04nfaUIusCnix531v/N777trx+ON2JXWg1by60NdPVKz9TAhkBHhtiXruflHfeSf0xz4GNbIdtHkzUKm4ncIIcu4ceOwI7L59sE//q/uu6ZgJ/1xJ8o+LyNqcpsLdxHxJf1k0pKaRhhqy5tcjCTVJOLRJ8ueek1af/JlnJBzc6L5rSNrZu6aRiobUKqVHm2lqyc4DwFzg3y1u86ymwW0xwCgJiSR/5t8dZWkqkmUi1rqX2b2Nv7PMrRGR/OmnJAQk9FRbDAg1JNJIxZDU+iv3NdO2rAoUHp5cHhjYGoRzoyTSn7lFqi3ASy3U+96D8gs/BPLcgVwrV5BbwBjUd9wOPvQy4Ck0B0RrMZMGYFIqTd66cceGszNHxZlzXs4KEBGJF4d7SyIDqQMP1a6ZEwBq+61r1OPCnRIBjWx3SqtUu34+ZQB8y4G6NP/XsmePKmIvuooBDQ+qFpTurXJ+RwjkHdn5xpNlV9v8VsEzyzreXgE6JORVm78v+tqf/iotxiiLDCg4wrJt2waVZX+Uibu8ztw0d+s8NbWQG2j91I7v8sYb7qqk49BfpyxMcfLI3O3bhoqonJolQBMg4dmpBwO216fOxe2YAQRAJs44/VeqNUKkcIqSBDI50bGXuKAKBA7yfFCfnP7twhwqAFAFJ6zseOeASrOHUulA768iBJDpacj5c60TUqyR6WnI2bMLeNCFRycCUWnyK/Pbt28hwO4p5FITINHx858KmDenBEa3GKAJqMWQ06fXzAA+fQqoZ4BRXWEAAZQTbNnaAfrRxGcB4A8KBljZs0chTT/PLNLVsE5rl804dmztEnDsWEcWYDl0sSyCOP6s7N7tAbCKAImeeOInPLa3x8Wxux62Hnt17RHeq692+xggQNUJEljeFu/b935yQR2A+dlf8KwFqP3c2ori3GBAK+ZQuTXy2rGuAOC1eKusFY7m7nLbaQ2x2c8VmEXdZgABkBMnnCe3Wqgr4kygzcEnT3bLBF7FYhEQAT8jIkaFu358K2X59rQp2dl1CZichFy8uPqNNvT/7DnI1FQ3LcAVapAIgNzeXNu162Ylp6Z2lvO8mrtwsesSAEPAbA3y+uuFAPLqDDt5AgjjrlmApY8lcCXPPZp+470KzDuUk//u73SFJXi1dQk4Ot4LC9AsBgJmoF7fqSjLRsC9of0K5Bkba33t4cO9Pg4JC4jtsBLLN3GXymQr3uqRw6vHBMX/eGysVwC4wAALAFl+o0Kabs57zAACwMdfc9HdcjGBiPtfFEFOHF8dLzr1CgGA7SYFSB+jBybwCsIAmZyCTE4ujwMNADxzGnL2XJGa6Z1qsgBCVFFirS/UQ20TAYyGJNnKLnFRPZajRyE5A0b3GAUAyjKtesnlpUUQPvzKCgwobuaVV1r3GjutizNDQZuM1oEHAMCjLy1PXINJjTW9vhgGUCpZpQjzarHg2KPN2Dl1Y2NFmKyvETprIM/BR8d7bQEWQw7mWInRF00LNbRuJEf49ZOQ6emrEb5hKicmIGcmeg6ARbYYYsybikCnGwFYb4FQAbUYPD52tYg3LMD4GCTJHAD2VgKkqOVPKPFL4729/kUnRwDwy6OOuKUMEFkZI7rMAAJAxowr8sxBIdU7R2gJzPP/vHB14bNIhPKBA+sCgCIgaA3eMHBQ0dtvejEyJjYC1VMgtAxSBPvscy7b63kOB5gBz4OcOQ37/PMgRT3zABfiM4GKfT+Xd277X1U+cOAUjDfmYx1wQBNkdh7JXXeCX3qpaJ8i8KFDSO66E5irFSnangIglwCI8Y73/ckPjhoikvC6zc9RHO2ESHcywiuZQ0PgFw+h/pPvhRoZcbo/PgYkucsd9Pj2AbDSRBSU99NOyhyx/QNPW2MAgcY6gCEASJLBHhqFfellSJIX7RhqPRqLlHge2b6BpwDACED46ldfDHffPxak2XDsMkOqZ5YgtVBbhqDvuANqeNjJ5NgR8LPPgi/OgNqsBK9B/FWk9ek+kf9spIEMAISbN/26lIzUFLJ26/ErN0toqQGSPPiA8PnzVzVF8PS0JJ+/X2pwa3txhppCJr6WaNPgnkbThCuMAJRvfcffxpVgxhPorlsDrSGZhf+l34X/2NdBQ0OuXtj00nXXwX98L7wvPgjJbFvNUqt5fxrQdd+vBUF1bwMPCMBCh2W4ZegPK7OXfy9Ms5yoxZaSVnQ+Z6jhW1B+5chi8XOpvru6BGAZ8cgtkBMn3f10SR1EkFeNNmEQ/GXfbO2hRjuAAoAPFlKQeaVH4yC44LuiKXdN7wXQn/70YjboWmCntctSeB7MPZ90lrBLoCiAGIKq+/4cMv7joiAsC+XxRrl449TUjIAe9solBQZ3MyeofuyWhaBotfVqeLi7HiHDlsplZT3zlb4omkZTm4xqyg9YAXTl0uzeSOv/qnrasHSxVJYkLbta0ugM6UJMIAJb8bSJPG+0emn+0cacwXI9QkKA6CT/XBoEkacI3CkgFkTYF/67teZHIhcvdAv4iJAZk0k4fx8B2T8tCf1puXb4WqV8b5Xkb+I4yYTaaJBsZgADNPgWlI+Mg7ZscdnhRstsQ9Tz3MUE09OIt48Aly93nhcQZJVyyatZ+2v9Sf71a3WSq2ukyqwApi+qfzu0/BdBpewJI+u0PMYXZ5B88h4grLlAqCENDavgeUAYIvnUPZCZS213iTblWLNKJfAikW8VxJuW2+jFtZJpAIgH+v5RNlSlRm12iy44QkpqgMS33Sr5008Jz84uekHz85L/2z6Jb7+tcIRUZw4PIZW39Eu0ofp9AXTxUjvN0nQQ0CN9wb+UgY+GUZxRJ+qgFZA6/KEbrgdtvdEV6iYnIRNFN5mvAMudCFxWrVa8hNT+0lztIwDqK7XNUwvt8jgImJH+yt+Vme+O6kkuIpqozQRKw7ZnS4j0VEfVIBEIiGw1KJu6yPdnwvrH3wZESztD2x2YAAESVUqPBlo/VI/ryJmtog4HJhrMEOnI4xOBVVrrwPeQZPnefWn+hV90WKZWG6Ray8iMmxopeZ/TWn3NY66GSZaD0L40dG7jBYCtlnyTkUqyNP2das6PNV9a14amrpgbAm4tb6h+wxB9IA0jZJZzqHUemmJYY5Qp+T5S4EAc1h/YCBxY60ClWkMlSQiw+wHTDxw2c+FPJ0QPUV/1XLUSGCMgYeRdiyGWieeFkWsQVauBoUowk1j+0uGw/lMF8YbWOFZLHQxOCgFSA67zNm38DTDu99NkkOMYMYNBYBBUIRXUgRchEDAEqqxJ6VIJqfFmIfKknav9WQWYbJxpXQYnlxudDd/+1us9+L8sUfxLfpLcgiQFrEUsADtmCBaxxO3d7AleOSkqYJACVJkA8jzA85B63nEi+m4tqj85WK+faYTyH+xgmJq6PTz94o4d3siFCx8A5z+PKP4Q0uTmcp6XkGcAixsUa4gPN7VuFSNCppEb9HzExmTk+6+pkv+8YrvPTF/4D3LjyP8/hqdXG58XEYX3v2c4Deu75NKlHRxHw2C5UfJ8SGxeoXJZQwRIM0vGRAJ5U3nehCoF4xyUDym//EP/7rvH6JFH8iXzTExdwpr/AzrFY+gGNjliAAAAAElFTkSuQmCC">'
+      : iconSvg(icons[id]);
+    const sv = span.querySelector('svg');
+    if (sv) { sv.style.width = '26px'; sv.style.height = '26px'; sv.style.flex = 'none'; }
+    box.parentNode.insertBefore(span, box.nextSibling);
+  });
+})();
 
 document.getElementById('executionLogBtn').addEventListener('click', function() {
   if (executionLogOpen) closeExecutionLog(); else openExecutionLog();
@@ -6449,7 +6681,13 @@ async function loadExecutionLog() {
     const res = await api('/api/execution_log?levels=' + encodeURIComponent(levels.join(',')));
     const data = await res.json();
     if (el) {
-      el.textContent = (data.ok ? data.text : '') || 'No log entries yet';
+      // Only redraw when the text really changed, so a big log is not laid
+      // out again every second.
+      const newText = (data.ok ? data.text : '') || 'No log entries yet';
+      if (newText !== lastExecutionLogText) {
+        el.textContent = newText;
+        lastExecutionLogText = newText;
+      }
       if (document.getElementById('logAutoScroll').checked) el.scrollTop = el.scrollHeight;
     }
   } catch (e) {
@@ -10373,6 +10611,104 @@ async function restoreViewState() {
 })();
 setTimeout(restoreViewState, 300);
 
+// Keep Select Torrents mode (and the ticked torrents) across a page reload,
+// e.g. when the browser reloads this tab after you were on another tab.
+// Remembered in this browser tab only (sessionStorage).
+const SEL_KEY = 'torrentor_wui_sel';
+let selRestoreDone = false;
+function saveSelState() {
+  if (!selRestoreDone) return;
+  try {
+    if (selectMode) sessionStorage.setItem(SEL_KEY, JSON.stringify({ items: Array.from(selectedTorrents) }));
+    else sessionStorage.removeItem(SEL_KEY);
+  } catch (e) {}
+}
+(function() {
+  try {
+    const raw = sessionStorage.getItem(SEL_KEY);
+    if (raw) {
+      const v = JSON.parse(raw);
+      if (v && Array.isArray(v.items)) {
+        selectMode = true;
+        selectedTorrents = new Set(v.items.map(Number));
+        setBtnLabel(document.getElementById('selectModeBtn'), 'select', 'Exit Select Mode');
+        document.getElementById('selectActionsRow').style.display = 'flex';
+        document.getElementById('selCount').textContent = selectedTorrents.size + ' selected';
+        syncMainSelButtons();
+      }
+    }
+  } catch (e) {}
+  selRestoreDone = true;
+})();
+setInterval(saveSelState, 300);
+window.addEventListener('pagehide', saveSelState);
+document.addEventListener('visibilitychange', function() { if (document.hidden) saveSelState(); });
+
+// Press feedback: whatever you press (buttons, tick rows, menu items, popup
+// rows, torrent cards...) tints teal while the finger is down and for a
+// moment after, so every tap visibly registers. Red buttons tint red.
+(function() {
+  var SEL = 'button, [role="button"], [role="option"], [onclick], label, summary, a[href], .trkRow, .rssCard, .card[data-tindex]';
+  var cur = null, pendingEl = null, addTimer = null, shownAt = 0;
+  function isBig(el) {
+    var r = el.getBoundingClientRect();
+    return r.width * r.height > 0.5 * window.innerWidth * window.innerHeight;
+  }
+  function pressable(t) {
+    var el = (t && t.nodeType === 1) ? t : (t ? t.parentElement : null);
+    var n = 0;
+    while (el && el !== document.body && el !== document.documentElement && n < 8) {
+      var hit = el.matches(SEL);
+      if (!hit) {
+        try { hit = window.getComputedStyle(el).cursor === 'pointer'; } catch (e) { hit = false; }
+      }
+      if (hit) return isBig(el) ? null : el;
+      el = el.parentElement;
+      n++;
+    }
+    return null;
+  }
+  function clearNow() {
+    if (addTimer) { clearTimeout(addTimer); addTimer = null; }
+    pendingEl = null;
+    if (cur) {
+      cur.classList.remove('pressedNow');
+      cur.classList.remove('pressedDanger');
+      cur.classList.remove('pressedSoft');
+      cur = null;
+    }
+  }
+  function apply(el) {
+    cur = el;
+    shownAt = Date.now();
+    el.classList.add('pressedNow');
+    if (el.classList.contains('danger') || el.getAttribute('data-icon') === 'trashred') el.classList.add('pressedDanger');
+    if (el.matches('.card[data-tindex], .rssCard')) el.classList.add('pressedSoft');
+  }
+  document.addEventListener('pointerdown', function(e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    clearNow();
+    var el = pressable(e.target);
+    if (!el || el.disabled) return;
+    pendingEl = el;
+    addTimer = setTimeout(function() { addTimer = null; if (pendingEl) apply(pendingEl); }, 30);
+  }, true);
+  function release() {
+    if (addTimer) {
+      clearTimeout(addTimer);
+      addTimer = null;
+      if (pendingEl) apply(pendingEl);
+    }
+    var el = cur;
+    if (!el) return;
+    var wait = Math.max(0, 150 - (Date.now() - shownAt));
+    setTimeout(function() { if (cur === el) clearNow(); }, wait);
+  }
+  document.addEventListener('pointerup', release, true);
+  document.addEventListener('pointercancel', clearNow, true);
+  window.addEventListener('scroll', clearNow, true);
+})();
+
 const AUTO_ICONS = {
   'Refresh': 'refresh', 'Refresh All': 'refresh',
   'Apply': 'check', 'Apply Threshold': 'check', 'Use This Folder': 'check',
@@ -10432,9 +10768,33 @@ document.getElementById('refreshBtn').addEventListener('click', async function()
   btn.classList.remove('spin');
   void btn.offsetWidth;
   btn.classList.add('spin');
-  try { await Promise.all([refresh(), fetchTrackerHosts()]); } catch (e) {}
+  refreshOk = true;
+  try { await Promise.all([refresh(), fetchTrackerHosts()]); } catch (e) { refreshOk = false; }
   setTimeout(function() { btn.classList.remove('spin'); }, 700);
+  if (refreshOk) showRefreshToast('Refreshed', false);
+  else showRefreshToast("Couldn't reach the phone", true);
 });
+
+// Short message at the bottom of the page after pressing Refresh, so the
+// press visibly did (or did not) work.
+let refreshToastTimer = null;
+function showRefreshToast(text, bad) {
+  let el = document.getElementById('refreshToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'refreshToast';
+    el.style.cssText = 'position:fixed;left:50%;bottom:72px;transform:translateX(-50%);z-index:100000;' +
+      'padding:12px 22px;border-radius:0;font-size:18px;font-weight:700;color:#FFFFFF;' +
+      'pointer-events:none;opacity:0;transition:opacity 0.2s;max-width:86vw;text-align:center;';
+    document.body.appendChild(el);
+  }
+  el.textContent = text;
+  el.style.background = bad ? '#5A1D20' : '#0D47A1';
+  el.style.border = '5px solid ' + (bad ? '#FF5A5F' : '#000000');
+  el.style.opacity = '1';
+  if (refreshToastTimer) clearTimeout(refreshToastTimer);
+  refreshToastTimer = setTimeout(function() { el.style.opacity = '0'; }, 1600);
+}
 
 // ---- "Paste from Clipboard" button (same idea as the app's) ------------
 // One tap reads the clipboard; a magnet link or an info hash goes into the

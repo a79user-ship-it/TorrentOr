@@ -137,6 +137,19 @@ object TabIcons {
             s("M5 20.2h14", "#0A2558", 2.4f),
             s("M5 20.2h8.6", "#4FD1C5", 2.4f)
         ),
+        "warning" to listOf(
+            // Amber warning triangle with an exclamation mark.
+            f("M12 2.5L23 21H1z", "#FFC107"),
+            s("M12 2.5L23 21H1z", "#0B2557", 1.2f),
+            s("M12 9.5v6", "#3E2723", 2.2f),
+            s("M12 18.2h.01", "#3E2723", 2.6f)
+        ),
+        "autoscroll" to listOf(
+            // Green down arrow over a line (Auto-scroll).
+            s("M12 4v14", "#66BB6A", 3f),
+            s("M6.5 12.5L12 18l5.5-5.5", "#66BB6A", 3f),
+            s("M5 21h14", "#B0BEC5", 2.4f)
+        ),
         "updategear" to listOf(
             // Gear (eight teeth and a ring) with a teal update arrow inside
             // and a small progress bar underneath.

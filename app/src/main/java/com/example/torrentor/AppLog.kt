@@ -31,7 +31,7 @@ object AppLog {
         val message: String
     )
 
-    private const val MAX_ENTRIES = 1000
+    private const val MAX_ENTRIES = 5000
     private const val FILE_NAME = "execution.log"
 
     private val lock = Any()
