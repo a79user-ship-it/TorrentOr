@@ -5481,11 +5481,20 @@ function setupPeriodMenu() {
     if (menu.style.display === 'none') {
       buildMenu();
       menu.style.display = 'block';
+      // Not enough room below the button for every choice: keep the menu
+      // inside the screen and let it scroll.
+      const room = window.innerHeight - btn.getBoundingClientRect().bottom - 16;
+      menu.style.maxHeight = Math.max(160, room) + 'px';
+      menu.style.overflowY = 'auto';
+      menu.style.overscrollBehavior = 'contain';
+      menu.style.webkitOverflowScrolling = 'touch';
     } else {
       menu.style.display = 'none';
     }
   });
   document.addEventListener('click', function() { menu.style.display = 'none'; });
+  // Touching or scrolling inside the open menu must not close it.
+  menu.addEventListener('click', function(ev) { ev.stopPropagation(); });
   paintButton();
   fetchSpeedHistory();
 }

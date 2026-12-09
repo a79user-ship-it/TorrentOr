@@ -855,7 +855,11 @@ class MainActivity : AppCompatActivity() {
         // main screen itself, Back keeps its normal behavior (exit).
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (isOnMainScreen && trackerDrawerOpen) {
+                val openPeriodList = periodList
+                if (openPeriodList != null && openPeriodList.visibility == android.view.View.VISIBLE) {
+                    // Back closes the open Period list first.
+                    openPeriodList.visibility = android.view.View.GONE
+                } else if (isOnMainScreen && trackerDrawerOpen) {
                     trackerDrawerClose?.invoke()
                 } else if (isOnMainScreen && selectMode) {
                     // Back closes selection first, like the X in the bar.
@@ -1253,6 +1257,52 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        // Period list open: swipes scroll the page normally and the list
+        // stays; a plain tap outside the list only closes it.
+        val openList = periodList
+        if (openList != null && openList.visibility == android.view.View.VISIBLE && openList.isAttachedToWindow) {
+            when (ev.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    popupTapCandidate = true
+                    popupDownX = ev.rawX
+                    popupDownY = ev.rawY
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    if (popupTapCandidate) {
+                        val slop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+                        val dx = ev.rawX - popupDownX
+                        val dy = ev.rawY - popupDownY
+                        if (dx * dx + dy * dy > slop * slop) popupTapCandidate = false
+                    }
+                }
+                android.view.MotionEvent.ACTION_UP -> {
+                    if (popupTapCandidate) {
+                        popupTapCandidate = false
+                        val loc = IntArray(2)
+                        openList.getLocationOnScreen(loc)
+                        val inside = ev.rawX >= loc[0] && ev.rawX <= loc[0] + openList.width &&
+                            ev.rawY >= loc[1] && ev.rawY <= loc[1] + openList.height
+                        if (!inside) {
+                            // The page must not also react to this tap.
+                            val cancel = android.view.MotionEvent.obtain(ev)
+                            cancel.action = android.view.MotionEvent.ACTION_CANCEL
+                            val result = super.dispatchTouchEvent(cancel)
+                            cancel.recycle()
+                            openList.visibility = android.view.View.GONE
+                            // Same bookkeeping as a normal finger-up below.
+                            val upNow = System.currentTimeMillis()
+                            cancelHoldSelect()
+                            lastTouchHoldMs = upNow - fingerDownSince
+                            lastTouchUpAt = upNow
+                            fingerDown = false
+                            return result
+                        }
+                    }
+                }
+                android.view.MotionEvent.ACTION_CANCEL -> popupTapCandidate = false
+            }
+        }
+
         when (ev.actionMasked) {
             android.view.MotionEvent.ACTION_MOVE -> {
                 if (holdSelectRunnable != null) {
@@ -2324,7 +2374,7 @@ class MainActivity : AppCompatActivity() {
                 setStroke((3 * periodDensity).toInt(), Color.BLACK)
                 cornerRadius = 0f
             }
-            setOnClickListener { showSpeedPeriodPopup(this) }
+            setOnClickListener { togglePeriodList(this) }
         }
         val periodRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2340,6 +2390,26 @@ class MainActivity : AppCompatActivity() {
             addView(periodButton)
         }
         root.addView(periodRow)
+        // The Period choices open right here in the page, under the button
+        // (empty until opened), so they scroll with the page and are cut off
+        // at the header and footer like everything else.
+        val periodListBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = android.view.View.GONE
+            setPadding(0, (4 * periodDensity).toInt(), 0, (4 * periodDensity).toInt())
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.parseColor("#2D2D2D"))
+                setStroke((3 * periodDensity).toInt(), Color.BLACK)
+                cornerRadius = 0f
+            }
+        }
+        periodList = periodListBox
+        root.addView(
+            periodListBox,
+            LinearLayout.LayoutParams((190 * periodDensity).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = (8 * periodDensity).toInt()
+            }
+        )
         refreshSpeedGraph()
         val speedGraphFrame = FrameLayout(this)
         // The graph keeps its own height and bottom margin; the speed text
@@ -12093,6 +12163,11 @@ class MainActivity : AppCompatActivity() {
     )
     private var speedGraphPeriodSec = 60
     private var speedGraphLastDown = 0
+    // The Period choices: a list inside the page, right under the button.
+    private var periodList: LinearLayout? = null
+    private var popupTapCandidate = false
+    private var popupDownX = 0f
+    private var popupDownY = 0f
     private var speedGraphLastUp = 0
 
     private fun speedGraphPeriodLabel(sec: Int): String =
@@ -12114,25 +12189,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showSpeedPeriodPopup(anchor: TextView) {
-        val d = resources.displayMetrics.density
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.parseColor("#2D2D2D"))
-                setStroke((3 * d).toInt(), Color.BLACK)
-                cornerRadius = 0f
-            }
+    private fun togglePeriodList(anchor: TextView) {
+        val box = periodList ?: return
+        if (box.visibility == android.view.View.VISIBLE) {
+            box.visibility = android.view.View.GONE
+            return
         }
-        val popup = android.widget.PopupWindow(
-            box,
-            (190 * d).toInt(),
-            android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
-            true
-        )
-        popup.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
-        popup.elevation = 12 * d
+        val d = resources.displayMetrics.density
+        box.removeAllViews()
         for ((label, sec) in speedGraphPeriods) {
             val selected = sec == speedGraphPeriodSec
             val item = TextView(this).apply {
@@ -12152,12 +12216,17 @@ class MainActivity : AppCompatActivity() {
                         .edit().putInt("period_sec", sec).apply()
                     anchor.text = label + "  \u25BE"
                     refreshSpeedGraph()
-                    popup.dismiss()
+                    box.visibility = android.view.View.GONE
                 }
             }
             box.addView(item)
         }
-        popup.showAsDropDown(anchor)
+        // Line the list up under the button (not under the "Period:" label).
+        (box.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.leftMargin = anchor.left
+            box.layoutParams = lp
+        }
+        box.visibility = android.view.View.VISIBLE
     }
 
     // The old block-character sparkline (▁▂▃▄▅▆▇█, built by a removed
