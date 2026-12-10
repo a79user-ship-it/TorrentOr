@@ -503,7 +503,9 @@ class MainActivity : AppCompatActivity() {
             text == "Disable DHT" || text == "Disable PEX" || text == "Disable LSD" -> "selectnone"
             text == "Copy Address" || text == "Copy Tailscale Address" -> "copy"
             text == "Change Default Folder" -> "edit"
-            text == "Create Folder Here" -> "folder"
+            text == "Create Folder Here" -> "foldernew"
+            text == "Open destination folder" -> "folder"
+            text == "Choose file manager" -> "list"
             text == "Stream" -> "stream"
             text == "Open" -> "files"
             text == "Open Site" -> "connection"
@@ -6518,8 +6520,14 @@ class MainActivity : AppCompatActivity() {
     // create new folders; it never deletes, renames or moves anything by
     // itself - the caller decides what onPicked does with the chosen path.
     private fun showFolderPickerDialog(startPath: String, onPicked: (String) -> Unit) {
+        // Android does not let apps list "/" or "/storage", so a picker that
+        // starts there would show no folders at all and could never leave.
+        // Start at internal storage instead whenever the folder is one of those,
+        // is missing, or cannot be read.
         var currentDir = File(startPath).let {
-            if (it.isDirectory) it else File("/storage/emulated/0")
+            val unreadable = it.absolutePath == "/" || it.absolutePath == "/storage" ||
+                !it.isDirectory || !it.canRead()
+            if (unreadable) File("/storage/emulated/0") else it
         }
 
         // Bug fix: this used to dismiss() the whole AlertDialog and build a
@@ -6540,9 +6548,49 @@ class MainActivity : AppCompatActivity() {
         // This dialog (used for the default save folder and for a single
         // torrent's save folder) uses white button text; the arrows stay blue.
         val pickerBlue = Color.WHITE
+        // A clear teal tint over the whole button from the moment a finger
+        // touches it, kept for a moment after it lifts so a quick tap is still
+        // seen. (Android's own pressed state is delayed inside a scrolling list
+        // and lasts only a few milliseconds, so it was not visible.)
+        // asBackground: draw the tint as the button's background instead of on top
+        // of it (used for the flat dialog buttons, where the on-top version
+        // did not show).
+        fun pressTint(
+            b: Button,
+            tintColor: Int = Color.argb(0xB0, 0x4F, 0xD1, 0xC5),
+            asBackground: Boolean = false
+        ) {
+            val tint = android.graphics.drawable.GradientDrawable().apply {
+                setColor(tintColor)
+                cornerRadius = 8f * resources.displayMetrics.density
+            }
+            val clear = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            if (asBackground) b.background = clear
+            var clearTint: Runnable? = null
+            b.setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> {
+                        clearTint?.let { v.removeCallbacks(it) }
+                        if (asBackground) v.background = tint else v.foreground = tint
+                    }
+                    android.view.MotionEvent.ACTION_UP,
+                    android.view.MotionEvent.ACTION_CANCEL -> {
+                        clearTint?.let { v.removeCallbacks(it) }
+                        val r = Runnable {
+                            if (asBackground) v.background = clear else v.foreground = null
+                        }
+                        clearTint = r
+                        v.postDelayed(r, 180L)
+                    }
+                }
+                false
+            }
+        }
+
         fun styleBlue(b: Button) {
             b.tag = "keep_text_color"
             b.setTextColor(pickerBlue)
+            pressTint(b)
         }
 
         // Feature: Back/Forward folder history, browser-style. "Up" only
@@ -6567,6 +6615,7 @@ class MainActivity : AppCompatActivity() {
             styleBlue(this)
         }
 
+        var listToken = 0
         fun refreshContents() {
             try {
                 pathText.text = currentDir.absolutePath
@@ -6593,35 +6642,48 @@ class MainActivity : AppCompatActivity() {
                     folderListLayout.addView(upRow)
                 }
 
-                val subFolders = try {
-                    currentDir.listFiles { f -> f.isDirectory }
-                        ?.sortedBy { it.name.lowercase() }
-                        ?: emptyList()
-                } catch (_: Throwable) {
-                    emptyList()
+                // Listing a big folder (thousands of files) on the main thread made
+                // the dialog slow to open, so list in the background and fill the
+                // rows in when ready.
+                val myToken = ++listToken
+                val dirToList = currentDir
+                val loading = TextView(this).apply {
+                    text = "Loading…"
+                    setPadding(0, 8, 0, 8)
                 }
-
-                if (subFolders.isEmpty()) {
-                    val empty = TextView(this).apply {
-                        text = "No subfolders here"
-                        setPadding(0, 8, 0, 8)
+                folderListLayout.addView(loading)
+                Thread {
+                    val subFolders = try {
+                        dirToList.listFiles { f -> f.isDirectory }
+                            ?.sortedBy { it.name.lowercase() }
+                            ?: emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
                     }
-                    folderListLayout.addView(empty)
-                }
-
-                for (folder in subFolders) {
-                    val row = Button(this).apply {
-                        text = folder.name
-                        styleBlue(this)
-                        setOnClickListener {
-                            backStack.add(currentDir)
-                            forwardStack.clear()
-                            currentDir = folder
-                            refreshContents()
+                    runOnUiThread {
+                        if (myToken != listToken || isFinishing) return@runOnUiThread
+                        folderListLayout.removeView(loading)
+                        if (subFolders.isEmpty()) {
+                            folderListLayout.addView(TextView(this).apply {
+                                text = "No subfolders here"
+                                setPadding(0, 8, 0, 8)
+                            })
+                        }
+                        for (folder in subFolders) {
+                            val row = Button(this).apply {
+                                text = folder.name
+                                styleBlue(this)
+                                setOnClickListener {
+                                    backStack.add(currentDir)
+                                    forwardStack.clear()
+                                    currentDir = folder
+                                    refreshContents()
+                                }
+                            }
+                            folderListLayout.addView(row)
                         }
                     }
-                    folderListLayout.addView(row)
-                }
+                }.start()
             } catch (e: Throwable) {
                 // Belt-and-braces: never let a folder-browsing hiccup take
                 // the whole app down, just show what we can.
@@ -6675,14 +6737,10 @@ class MainActivity : AppCompatActivity() {
 
         refreshContents()
 
-        // Bug fix: AlertDialog dismisses on any button tap by default,
-        // which used to close this whole picker the moment "New Folder"
-        // was tapped - the user then had to reopen Change Save Folder and
-        // navigate all the way back down to find the folder they just
-        // created. Overriding the neutral button's listener after show()
-        // (instead of passing one straight to setNeutralButton) keeps this
-        // dialog open; Use This Folder / Cancel keep their normal
-        // dismiss-on-tap behavior, which is what's wanted for those two.
+        // AlertDialog dismisses on any button tap by default, which used to
+        // close this whole picker the moment "New Folder" was tapped.
+        // Overriding the neutral button's listener after show() keeps this
+        // dialog open for New Folder.
         val dialog = IconDialogBuilder(this)
             .setTitle("Choose Folder")
             .setView(root)
@@ -6694,6 +6752,24 @@ class MainActivity : AppCompatActivity() {
             .create()
 
         dialog.show()
+
+        // Use This Folder and Cancel normally close the dialog the instant the
+        // finger lifts, so Android's own teal press colour could hardly be
+        // seen. Wait a moment first.
+        var closing = false
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { v ->
+            if (closing) return@setOnClickListener
+            closing = true
+            v.postDelayed({
+                dialog.dismiss()
+                onPicked(currentDir.absolutePath)
+            }, 220L)
+        }
+        dialog.getButton(AlertDialog.BUTTON_NEGATIVE).setOnClickListener { v ->
+            if (closing) return@setOnClickListener
+            closing = true
+            v.postDelayed({ dialog.dismiss() }, 220L)
+        }
 
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
             showCreateFolderDialog(currentDir) { newFolder ->
@@ -11772,79 +11848,139 @@ class MainActivity : AppCompatActivity() {
         chooseOnly: Boolean = false
     ) {
         val d = resources.displayMetrics.density
+        fun dp(v: Int) = (v * d).toInt()
+        val teal = Color.parseColor("#2EC4B6")
+        val cardColor = Color.rgb(38, 42, 52)
+        val currentPkg = getSharedPreferences("file_manager_pref", MODE_PRIVATE)
+            .getString("package", null)
+        val iconHelper = TextView(this)
 
         val list = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * d).toInt(), (8 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+            setPadding(dp(16), dp(18), dp(16), dp(10))
         }
 
+        var dlg: android.app.AlertDialog? = null
         val dialog = android.app.AlertDialog.Builder(this)
             .setView(ScrollView(this).apply { addView(list) })
-            .setNegativeButton("Cancel", null)
             .create()
+        dlg = dialog
+        // Rounded dark dialog.
         dialog.window?.setBackgroundDrawable(
-            android.graphics.drawable.ColorDrawable(Color.rgb(28, 30, 38))
+            android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(28, 30, 38))
+                cornerRadius = 20f * d
+            }
         )
 
         list.addView(TextView(this).apply {
-            text = if (chooseOnly) "Choose file manager" else "Open destination folder"
+            text = if (chooseOnly) "Choose file manager" else "Open folder with"
             setTextColor(Color.WHITE)
             textSize = 20f
             typeface = android.graphics.Typeface.DEFAULT_BOLD
-            setPadding(0, (8 * d).toInt(), 0, (10 * d).toInt())
+            setPadding(dp(4), 0, 0, dp(4))
+            TabIcons.apply(this, if (chooseOnly) "list" else "folder", 24, 10)
         })
 
         list.addView(TextView(this).apply {
             text = if (chooseOnly) {
-                "Pick the file manager to use for Open destination folder."
+                "Used when you tap Open destination folder."
             } else {
                 "Pick a file manager. The folder path is copied so you can go to it:\n$path"
             }
-            setTextColor(Color.LTGRAY)
-            textSize = 14f
-            setPadding(0, 0, 0, (10 * d).toInt())
+            setTextColor(Color.rgb(184, 188, 200))
+            textSize = 13f
+            setPadding(dp(4), 0, 0, dp(14))
         })
 
-        fun addRow(label: String, icon: android.graphics.drawable.Drawable?, onPick: () -> Unit) {
+        // One rounded card row: icon, full name, optional trailing view.
+        fun card(
+            label: String,
+            appIcon: android.graphics.drawable.Drawable?,
+            iconName: String?,
+            trailing: android.view.View?,
+            selected: Boolean,
+            onTap: () -> Unit
+        ): LinearLayout {
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
-                minimumHeight = (54 * d).toInt()
-                setPadding(0, (6 * d).toInt(), 0, (6 * d).toInt())
-                isClickable = true
-                setOnClickListener {
-                    dialog.dismiss()
-                    onPick()
+                minimumHeight = dp(56)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(cardColor)
+                    cornerRadius = 14f * d
+                    if (selected) setStroke(dp(2), teal)
                 }
+                isClickable = true
+                setOnClickListener { onTap() }
             }
-            if (icon != null) {
+            val iconDrawable = appIcon
+                ?: iconName?.let { TabIcons.inlineDrawable(iconHelper, it, 26) }
+            if (iconDrawable != null) {
                 row.addView(
-                    android.widget.ImageView(this).apply { setImageDrawable(icon) },
-                    LinearLayout.LayoutParams((40 * d).toInt(), (40 * d).toInt())
+                    android.widget.ImageView(this).apply { setImageDrawable(iconDrawable) },
+                    LinearLayout.LayoutParams(dp(40), dp(40))
                 )
             }
-            row.addView(TextView(this).apply {
-                text = label
-                setTextColor(Color.WHITE)
-                textSize = 17f
-                setPadding((14 * d).toInt(), 0, 0, 0)
-            })
-            list.addView(row)
+            row.addView(
+                TextView(this).apply {
+                    text = label
+                    setTextColor(Color.WHITE)
+                    textSize = 16f
+                    setPadding(dp(14), 0, dp(8), 0)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+            if (trailing != null) row.addView(trailing)
+            list.addView(
+                row,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            )
+            return row
         }
 
-        val rememberBox = android.widget.CheckBox(this).apply {
-            text = "Always use this one"
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            buttonTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+        fun chevron(): android.view.View = TextView(this).apply {
+            text = "\u203A"
+            setTextColor(Color.rgb(108, 114, 130))
+            textSize = 24f
         }
-        if (!chooseOnly) list.addView(rememberBox)
+
+        // Selected = teal tick, not selected = empty ring.
+        fun radio(on: Boolean): android.view.View = android.widget.ImageView(this).apply {
+            if (on) {
+                setImageDrawable(TabIcons.inlineDrawable(iconHelper, "check", 24))
+            } else {
+                setImageDrawable(android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.OVAL
+                    setColor(Color.TRANSPARENT)
+                    setStroke(dp(2), Color.rgb(108, 114, 130))
+                    setSize(dp(22), dp(22))
+                })
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+        }
+
+        // Set by the "Always use the one I pick" switch (opening a folder only).
+        var alwaysOn = false
 
         for ((label, ri) in managers) {
-            addRow(label, ri.loadIcon(packageManager)) {
-                if (chooseOnly || rememberBox.isChecked) {
+            val pkg = ri.activityInfo.packageName
+            val isCurrent = chooseOnly && pkg == currentPkg
+            card(
+                label,
+                ri.loadIcon(packageManager),
+                null,
+                if (chooseOnly) radio(isCurrent) else chevron(),
+                isCurrent
+            ) {
+                dlg?.dismiss()
+                if (chooseOnly || alwaysOn) {
                     getSharedPreferences("file_manager_pref", MODE_PRIVATE).edit()
-                        .putString("package", ri.activityInfo.packageName).apply()
+                        .putString("package", pkg).apply()
                 }
                 if (chooseOnly) {
                     Toast.makeText(this, "$label will be used", Toast.LENGTH_SHORT).show()
@@ -11859,20 +11995,65 @@ class MainActivity : AppCompatActivity() {
                 text = "No file manager apps found."
                 setTextColor(Color.WHITE)
                 textSize = 16f
+                setPadding(dp(4), dp(4), 0, dp(10))
             })
         }
 
         if (!chooseOnly) {
-            addRow("System folder screen", null) { openFolderWithSystemPicker(path) }
+            val sw = android.widget.Switch(this).apply {
+                isChecked = false
+                thumbTintList = android.content.res.ColorStateList.valueOf(Color.WHITE)
+                trackTintList = android.content.res.ColorStateList.valueOf(Color.rgb(90, 96, 112))
+                setOnCheckedChangeListener { _, on ->
+                    alwaysOn = on
+                    trackTintList = android.content.res.ColorStateList.valueOf(
+                        if (on) teal else Color.rgb(90, 96, 112)
+                    )
+                }
+            }
+            val pinRow = card("Always use the one I pick", null, "star", sw, false) {
+                sw.isChecked = !sw.isChecked
+            }
+            (pinRow.layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
+            card("System folder screen", null, "storage", chevron(), false) {
+                dlg?.dismiss()
+                openFolderWithSystemPicker(path)
+            }
         } else {
-            addRow("Ask me each time", null) {
+            val askRow = card(
+                "Ask me each time", null, "list",
+                radio(currentPkg == null), currentPkg == null
+            ) {
+                dlg?.dismiss()
                 getSharedPreferences("file_manager_pref", MODE_PRIVATE).edit().clear().apply()
                 Toast.makeText(this, "The list will show each time", Toast.LENGTH_SHORT).show()
             }
+            (askRow.layoutParams as LinearLayout.LayoutParams).topMargin = dp(8)
         }
 
+        // Cancel: teal text button with an X icon, bottom right.
+        val cancel = TextView(this).apply {
+            text = "Cancel"
+            setTextColor(teal)
+            textSize = 15f
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+            TabIcons.apply(this, "selectnone", 20, 8)
+            isClickable = true
+            setOnClickListener { dlg?.dismiss() }
+        }
+        list.addView(
+            cancel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = android.view.Gravity.END
+                topMargin = dp(6)
+            }
+        )
+
         dialog.show()
-        dialog.getButton(android.app.AlertDialog.BUTTON_NEGATIVE)?.setTextColor(Color.WHITE)
     }
 
     private fun openFolderWithSystemPicker(path: String) {
@@ -16504,13 +16685,14 @@ class SwatchSpan(private val fill: Int, private val density: Float) : android.te
 // is not in the table is left exactly as it was.
 private object DialogIcons {
     fun names(label: String): List<String> = when (label.trim().lowercase()) {
-        "cancel", "close", "later" -> listOf("selectnone")
+        "cancel", "close" -> listOf("selectnone")
+        "later" -> listOf("clockalert")
         "remove", "delete", "remove torrent only", "delete torrent only", "clear all" -> listOf("trashred")
         "remove + files", "delete + files" -> listOf("trashred", "folder")
         "ok", "done", "continue", "apply", "use this folder", "turn on" -> listOf("check")
         "stream anyway" -> listOf("stream")
         "add", "add all", "create" -> listOf("plus")
-        "new folder" -> listOf("folder")
+        "new folder" -> listOf("foldernew")
         "restore", "reset", "replace" -> listOf("refresh")
         "rename" -> listOf("edit")
         "save" -> listOf("save")

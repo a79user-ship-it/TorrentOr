@@ -250,9 +250,11 @@ object UpdateChecker {
         activity: Activity,
         label: String,
         blackOutline: Boolean = false,
+        square: Boolean = false,
         onClick: () -> Unit
     ): android.widget.TextView {
-        val radius = px(activity, 26).toFloat()
+        // square = straight rectangle (no rounded corners).
+        val radius = if (square) 0f else px(activity, 26).toFloat()
         val fill = android.graphics.drawable.GradientDrawable(
             android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
             intArrayOf(
@@ -320,7 +322,8 @@ object UpdateChecker {
                 // Square grey box with a white outline.
                 setColor(android.graphics.Color.parseColor("#3E4147"))
                 cornerRadius = 0f
-                setStroke(px(activity, 2), android.graphics.Color.WHITE)
+                // Lime green, same as the speed graph.
+                setStroke(px(activity, 3), android.graphics.Color.parseColor("#8BC34A"))
             }
             setPadding(px(activity, 14), px(activity, 14), px(activity, 14), px(activity, 14))
         }
@@ -336,7 +339,7 @@ object UpdateChecker {
                     android.graphics.Color.parseColor("#26A69A")
                 )
             ).apply {
-                cornerRadius = px(activity, 22).toFloat()
+                cornerRadius = 0f
                 setStroke(px(activity, 3), android.graphics.Color.BLACK)
             }
             setPadding(px(activity, 18), px(activity, 16), px(activity, 18), px(activity, 16))
@@ -418,7 +421,7 @@ object UpdateChecker {
                 activity,
                 "Dear user, you are using the newest version ",
                 "v$installed",
-                " of TorrentOr. Thanks for using it."
+                ". Thank you for using TorrentOr."
             ).apply { setPadding(px(activity, 6), 0, px(activity, 6), px(activity, 4)) },
             android.widget.LinearLayout.LayoutParams(matchW, wrapH)
         )
@@ -453,7 +456,7 @@ object UpdateChecker {
                 bottomMargin = px(activity, 12)
             }
         )
-        panel.addView(pillButton(activity, "OK", true) { dialog.dismiss() })
+        panel.addView(pillButton(activity, "OK", true, true) { dialog.dismiss() })
 
         dialog.setContentView(panel)
         dialog.window?.apply {
@@ -532,7 +535,8 @@ object UpdateChecker {
                 // Square grey box with a white outline.
                 setColor(android.graphics.Color.parseColor("#3E4147"))
                 cornerRadius = 0f
-                setStroke(px(activity, 2), android.graphics.Color.WHITE)
+                // Lime green, same as the speed graph.
+                setStroke(px(activity, 3), android.graphics.Color.parseColor("#8BC34A"))
             }
             setPadding(px(activity, 14), px(activity, 14), px(activity, 14), px(activity, 12))
         }
@@ -549,7 +553,7 @@ object UpdateChecker {
                     android.graphics.Color.parseColor("#26A69A")
                 )
             ).apply {
-                cornerRadius = px(activity, 22).toFloat()
+                cornerRadius = 0f
                 setStroke(px(activity, 3), android.graphics.Color.BLACK)
             }
             setPadding(px(activity, 18), px(activity, 16), px(activity, 18), px(activity, 16))
@@ -652,7 +656,7 @@ object UpdateChecker {
                     activity,
                     "Dear user, these are the release notes of your installed version ",
                     "v$version",
-                    ". Thanks for using TorrentOr."
+                    ". Thank you for using TorrentOr."
                 ).apply { setPadding(px(activity, 6), px(activity, 14), px(activity, 6), px(activity, 4)) },
                 android.widget.LinearLayout.LayoutParams(matchW, wrapH)
             )
@@ -786,7 +790,7 @@ object UpdateChecker {
             }
         if (mode == 0) {
             panel.addView(
-                pillButton(activity, "DOWNLOAD NOW", true) {
+                pillButton(activity, "DOWNLOAD NOW", true, true) {
                     dialog.dismiss()
                     try {
                         activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(r.url)))
@@ -979,7 +983,7 @@ object UpdateChecker {
         background = android.graphics.drawable.GradientDrawable().apply {
             setColor(fill)
             setStroke(px(activity, 3), android.graphics.Color.BLACK)
-            cornerRadius = px(activity, 26).toFloat()
+            cornerRadius = 0f
         }
         setOnClickListener { onClick() }
         TabIcons.apply(this, icon, 32, 12)
