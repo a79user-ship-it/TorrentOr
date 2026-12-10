@@ -810,6 +810,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         installDeepBlueButtonWatcher()
+        warmUpFolderOpening()
 
         try {
             (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager)
@@ -4249,6 +4250,27 @@ class MainActivity : AppCompatActivity() {
                                 IconMenuItem("Edit", "edit", true) {
                                     showEditFeedScreen(feed)
                                 },
+                                IconMenuItem("Forget added items", "recheck", true) {
+                                    IconDialogBuilder(this@MainActivity)
+                                        .setTitle("Forget added items?")
+                                        .setMessage(
+                                            "The \"Added\" marks of this feed are cleared, so those " +
+                                                    "items can be added again. Auto-download will not " +
+                                                    "download them by itself. Torrents already in your " +
+                                                    "list are not touched.\n\n$feed"
+                                        )
+                                        .setNegativeButton("Cancel", null)
+                                        .setPositiveButton("Forget") { _, _ ->
+                                            RssManager.forgetAdded(this@MainActivity, feed)
+                                            Toast.makeText(
+                                                this@MainActivity,
+                                                "Added marks cleared",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                            refreshUi()
+                                        }
+                                        .show()
+                                },
                                 IconMenuItem("Remove", "trashred", true) {
                                     confirmRemoveFeed(feed) { refreshUi() }
                                 }
@@ -4273,8 +4295,7 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 val infoText = TextView(this).apply {
-                    text = "${items.size} item(s)  •  " +
-                            "Auto-download: ${if (autoOn) "On" else "Off"}  •  $updatedText"
+                    text = "${items.size} item(s)  •  $updatedText"
                     textSize = 13f
                     setTextColor(Color.WHITE)
                     setPadding(0, 0, 0, 8)
@@ -4301,10 +4322,66 @@ class MainActivity : AppCompatActivity() {
                 buttonRow.addView(openButton)
                 buttonRow.addView(refreshFeedButton)
 
-                feedCard.addView(nameText)
-                feedCard.addView(urlText)
+                // Website icon at the left, then the name and address.
+                val iconSize = (44 * resources.displayMetrics.density).toInt()
+                val iconView = android.widget.ImageView(this).apply {
+                    scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+                    layoutParams = LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                        marginEnd = (12 * resources.displayMetrics.density).toInt()
+                    }
+                }
+                bindSiteIcon(
+                    iconView,
+                    SiteIcons.hostOf(feed),
+                    iconSize,
+                    10 * resources.displayMetrics.density,
+                    TabIcons.inlineDrawable(TextView(this), "rss", 30)
+                )
+                val textColumn = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                }
+                textColumn.addView(nameText)
+                textColumn.addView(urlText)
+                val headRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                }
+                headRow.addView(iconView)
+                headRow.addView(textColumn)
+
+                // Auto-download switch, in the colours of the current theme.
+                // Tapping it asks first; it only changes when confirmed.
+                val autoSwitch = ThemedSwitchView(
+                    this, autoOn, bgColor(), cardColor(), outlineColor(), pressedOutlineColor()
+                ).apply {
+                    // Only the question changes it: the card is redrawn after.
+                    setOnClickListener {
+                        toggleAutoDownload(feed, autoOn, true) { refreshUi() }
+                    }
+                }
+                val autoLabel = TextView(this).apply {
+                    text = "Auto-download"
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    layoutParams = LinearLayout.LayoutParams(
+                        0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+                    )
+                }
+                val autoRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(0, (4 * resources.displayMetrics.density).toInt(), 0, 0)
+                    addView(autoLabel)
+                    addView(autoSwitch)
+                }
+
+                feedCard.addView(headRow)
                 feedCard.addView(infoText)
                 feedCard.addView(buttonRow)
+                feedCard.addView(autoRow)
 
                 feedsLayout.addView(feedCard)
             }
@@ -4315,14 +4392,16 @@ class MainActivity : AppCompatActivity() {
         redrawList = { refreshUi() }
 
         // Refreshes all feeds on a background thread, then redraws the list.
-        fun startRefresh(manual: Boolean) {
+        fun startRefresh(manual: Boolean, onFinished: () -> Unit = {}) {
             if (loadRssFeeds().isEmpty()) {
                 statusText.text = "No feeds yet. Tap Add Feed to add one."
+                onFinished()
                 return
             }
 
             if (RssManager.isRefreshing()) {
                 statusText.text = "A refresh is already running..."
+                onFinished()
                 return
             }
 
@@ -4347,6 +4426,7 @@ class MainActivity : AppCompatActivity() {
 
                     refreshUi()
                     updateAutoRefreshText()
+                    onFinished()
                 }
             }.start()
         }
@@ -4426,7 +4506,12 @@ class MainActivity : AppCompatActivity() {
             addView(root)
         }
 
-        setContentView(outerScroll)
+        // Pull down from the top to refresh all feeds.
+        setContentView(
+            PullRefreshLayout(this, outerScroll, bgColor()) { finish ->
+                startRefresh(true, finish)
+            }
+        )
 
         refreshUi()
         updateAutoRefreshText()
@@ -4584,9 +4669,10 @@ class MainActivity : AppCompatActivity() {
             text = "Remove Feed"
         }
 
-        fun startRefresh(manual: Boolean) {
+        fun startRefresh(manual: Boolean, onFinished: () -> Unit = {}) {
             if (RssManager.isRefreshing()) {
                 statusText.text = "A refresh is already running..."
+                onFinished()
                 return
             }
 
@@ -4612,6 +4698,7 @@ class MainActivity : AppCompatActivity() {
                             "Refreshed: ${result.newItems} new item(s)."
                         else -> "Refreshed, no new items."
                     }
+                    onFinished()
                 }
             }.start()
         }
@@ -4831,7 +4918,12 @@ class MainActivity : AppCompatActivity() {
         root.addView(itemsLayout)
         root.addView(backButton)
 
-        setContentView(outerScroll)
+        // Pull down from the top to refresh this feed.
+        setContentView(
+            PullRefreshLayout(this, outerScroll, bgColor()) { finish ->
+                startRefresh(true, finish)
+            }
+        )
 
         refreshUi()
 
@@ -5360,12 +5452,32 @@ class MainActivity : AppCompatActivity() {
 
     // Auto-download on/off for one feed. Turning it on asks first, because
     // from then on the app adds torrents by itself.
-    private fun toggleAutoDownload(feed: String, currentlyOn: Boolean, onDone: () -> Unit) {
+    private fun toggleAutoDownload(
+        feed: String,
+        currentlyOn: Boolean,
+        confirmOff: Boolean = false,
+        onDone: () -> Unit
+    ) {
         if (currentlyOn) {
-            RssManager.setAutoDownload(this, feed, false)
-            AppLog.info("RSS: auto-download turned off for $feed")
-            Toast.makeText(this, "Auto-download turned off", Toast.LENGTH_SHORT).show()
-            onDone()
+            val turnOff = {
+                RssManager.setAutoDownload(this, feed, false)
+                AppLog.info("RSS: auto-download turned off for $feed")
+                Toast.makeText(this, "Auto-download turned off", Toast.LENGTH_SHORT).show()
+                onDone()
+            }
+            if (!confirmOff) {
+                turnOff()
+                return
+            }
+            IconDialogBuilder(this)
+                .setTitle("Turn off auto-download?")
+                .setMessage(
+                    "New items in this feed will no longer be added to your downloads " +
+                            "automatically.\n\n$feed"
+                )
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Turn off") { _, _ -> turnOff() }
+                .show()
             return
         }
 
@@ -5375,20 +5487,61 @@ class MainActivity : AppCompatActivity() {
             ""
         }
 
+        // Unticked by default: only items that appear from now on. Ticked:
+        // the items already in the list (that pass the filter and were not
+        // added yet) are added as well.
+        val pending = RssManager.existingToAdd(this, feed).size
+        val totalInList = RssManager.loadItems(this, feed).size
+        val density = resources.displayMetrics.density
+        val existingBox = android.widget.CheckBox(this).apply {
+            text = if (pending == totalInList) {
+                "Also add the $pending item(s) already in the list"
+            } else {
+                "Also add the $pending of the $totalInList item(s) already in the list"
+            }
+            setTextColor(Color.WHITE)
+            textSize = 14f
+            buttonTintList = android.content.res.ColorStateList.valueOf(Color.parseColor("#26A69A"))
+        }
+        val existingNote = TextView(this).apply {
+            text = "Only items that match the feed filter. Items you already added are skipped."
+            setTextColor(Color.parseColor("#9AA4B2"))
+            textSize = 12f
+        }
+        val extra = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val pad = (20 * density).toInt()
+            setPadding(pad, (4 * density).toInt(), pad, 0)
+            if (pending > 0) {
+                addView(existingBox)
+                addView(existingNote)
+            }
+        }
+
         IconDialogBuilder(this)
             .setTitle("Auto-download new items?")
             .setMessage(
                 "Every new item that appears in this feed from now on is added to your " +
                         "downloads automatically.\n\n" +
-                        "Items already in the feed are not added (use Add all for those)." +
+                        "Items already in the feed are not added unless you tick the box below." +
                         refreshNote +
                         "\n\n$feed"
             )
+            .setView(extra)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Turn on") { _, _ ->
                 RssManager.setAutoDownload(this, feed, true)
                 AppLog.info("RSS: auto-download turned on for $feed")
-                Toast.makeText(this, "Auto-download turned on", Toast.LENGTH_SHORT).show()
+                if (pending > 0 && existingBox.isChecked) {
+                    val started = RssManager.addExistingItems(this, feed)
+                    Toast.makeText(
+                        this,
+                        "Auto-download turned on, adding $started item(s)",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this, "Auto-download turned on", Toast.LENGTH_SHORT).show()
+                }
                 onDone()
             }
             .show()
@@ -11652,14 +11805,17 @@ class MainActivity : AppCompatActivity() {
         return if (relative.isBlank()) "$volumeId:" else "$volumeId:$relative"
     }
 
-    private fun openDownloadFolder(path: String = getGlobalSaveFolder()) {
-        // First choice: let the user pick any installed file manager and show
-        // the folder in it. File managers ask for a folder in different ways
-        // (document link or plain path, and different type names), so every
-        // way is tried and the managers that accept any of them are merged
-        // into one "Open with" list. If none accepts, fall back to the
-        // system folder screen below.
-        try {
+    // The file managers that accept "show this folder", per folder. Looking
+    // them up asks Android about every installed app, which is slow, so it is
+    // done off the screen thread and remembered.
+    private val folderViewerCache = java.util.concurrent.ConcurrentHashMap<String, List<Intent>>()
+
+    private fun probeFolderViewers(path: String): List<Intent> {
+        folderViewerCache[path]?.let { return it }
+        val result: List<Intent> = try {
+            // File managers ask for a folder in different ways (document
+            // link or plain path, and different type names), so every way
+            // is tried and the managers that accept any of them are merged.
             val viewAuthority = buildDocumentAuthorityForPath(path) ?: "primary:Download"
             val docUri = DocumentsContract.buildDocumentUri(
                 "com.android.externalstorage.documents",
@@ -11690,36 +11846,83 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+            found.values.toList()
+        } catch (e: Exception) {
+            e.printStackTrace()
+            emptyList()
+        }
+        folderViewerCache[path] = result
+        return result
+    }
 
-            if (found.isNotEmpty()) {
-                val list = found.values.toList()
-                val chooser = Intent.createChooser(list[0], "Open destination folder")
-                if (list.size > 1) {
-                    chooser.putExtra(
-                        Intent.EXTRA_INITIAL_INTENTS,
-                        list.drop(1).toTypedArray()
-                    )
-                }
-                // Some managers need a plain file path; Android normally
-                // refuses to hand one out, so allow it for this one call.
-                val oldPolicy = android.os.StrictMode.getVmPolicy()
-                try {
-                    android.os.StrictMode.setVmPolicy(
-                        android.os.StrictMode.VmPolicy.Builder().build()
-                    )
-                    startActivity(chooser)
-                } finally {
-                    android.os.StrictMode.setVmPolicy(oldPolicy)
-                }
-                return
+    // Opens the "Open with" list of file managers for a folder, or the
+    // file manager screen when none accepts a folder request.
+    private fun showFolderChooser(path: String, list: List<Intent>) {
+        if (list.isEmpty()) {
+            showFileManagerPicker(path)
+            return
+        }
+        try {
+            val chooser = Intent.createChooser(list[0], "Open destination folder")
+            if (list.size > 1) {
+                chooser.putExtra(
+                    Intent.EXTRA_INITIAL_INTENTS,
+                    list.drop(1).toTypedArray()
+                )
+            }
+            // Some managers need a plain file path; Android normally
+            // refuses to hand one out, so allow it for this one call.
+            val oldPolicy = android.os.StrictMode.getVmPolicy()
+            try {
+                android.os.StrictMode.setVmPolicy(
+                    android.os.StrictMode.VmPolicy.Builder().build()
+                )
+                startActivity(chooser)
+            } finally {
+                android.os.StrictMode.setVmPolicy(oldPolicy)
             }
         } catch (e: Exception) {
             e.printStackTrace()
+            showFileManagerPicker(path)
+        }
+    }
+
+    private fun openDownloadFolder(path: String = getGlobalSaveFolder()) {
+        // A file manager saved with "Always use the one I pick" opens at once.
+        val saved = getSharedPreferences("file_manager_pref", MODE_PRIVATE)
+            .getString("package", null)
+        if (saved != null) {
+            showFileManagerPicker(path)
+            return
         }
 
-        // No file manager accepts a folder request: let the user pick one of
-        // the installed file managers instead.
-        showFileManagerPicker(path)
+        // Already looked up (the app does this in the background when it
+        // starts): open straight away.
+        val cached = folderViewerCache[path]
+        if (cached != null) {
+            showFolderChooser(path, cached)
+            return
+        }
+
+        // Otherwise look it up off the screen thread, so the app stays smooth.
+        Thread {
+            val list = probeFolderViewers(path)
+            runOnUiThread { showFolderChooser(path, list) }
+        }.start()
+    }
+
+    // Done once in the background when the app opens, so the first tap on
+    // "Open destination folder" is quick too.
+    private fun warmUpFolderOpening() {
+        Thread {
+            try {
+                if (fileManagerCache == null) {
+                    fileManagerCache = findInstalledFileManagers()
+                }
+                probeFolderViewers(getGlobalSaveFolder())
+            } catch (_: Throwable) {
+            }
+        }.start()
     }
 
     // Names/packages of well-known file managers, plus any launcher app whose
@@ -13336,6 +13539,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Puts a website's icon into an ImageView. Shows the fallback picture
+    // until the icon has been downloaded (a few seconds the first time),
+    // then swaps it in.
+    private fun bindSiteIcon(
+        img: android.widget.ImageView,
+        host: String,
+        sizePx: Int,
+        radiusPx: Float,
+        fallback: android.graphics.drawable.Drawable?
+    ) {
+        val first = SiteIcons.tile(this, host, sizePx, radiusPx)
+        if (first != null) {
+            img.setImageDrawable(first)
+            return
+        }
+        img.setImageDrawable(fallback)
+        if (host.isEmpty()) return
+        var tries = 0
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val check = object : Runnable {
+            override fun run() {
+                tries++
+                val t = SiteIcons.tile(this@MainActivity, host, sizePx, radiusPx)
+                if (t != null) {
+                    img.setImageDrawable(t)
+                } else if (tries < 12 && img.isAttachedToWindow) {
+                    handler.postDelayed(this, 1500)
+                }
+            }
+        }
+        handler.postDelayed(check, 1500)
+    }
+
     private fun pinDrawable(color: Int, sizeDp: Int = 18): android.graphics.drawable.Drawable {
         val px = (sizeDp * resources.displayMetrics.density).toInt()
         val bmp = android.graphics.Bitmap.createBitmap(px, px, android.graphics.Bitmap.Config.ARGB_8888)
@@ -13427,7 +13663,7 @@ class MainActivity : AppCompatActivity() {
             // Nothing changed since the last redraw: leave the list alone
             // (this runs every second while the panel is open).
             val sig = "$total|${infos.count { it.hosts.isEmpty() }}|${infos.count { it.error }}|" +
-                "${infos.count { it.warning }}|$trackerFilter|" +
+                "${infos.count { it.warning }}|$trackerFilter|${SiteIcons.version()}|" +
                 counts.entries.joinToString(",") { it.key + "=" + it.value }
             if (sig == lastSig) return
             lastSig = sig
@@ -13443,7 +13679,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding((18 * density).toInt(), 0, 0, (10 * density).toInt())
             })
 
-            fun row(label: String, count: Int, key: String?, pinColor: Int) {
+            fun row(label: String, count: Int, key: String?, pinColor: Int, iconHost: String = "") {
                 val selected = trackerFilter == key
                 list.addView(TextView(this).apply {
                     text = "$label ($count)"
@@ -13453,7 +13689,9 @@ class MainActivity : AppCompatActivity() {
                     ellipsize = android.text.TextUtils.TruncateAt.END
                     gravity = android.view.Gravity.CENTER_VERTICAL
                     compoundDrawablePadding = (12 * density).toInt()
-                    setCompoundDrawablesRelative(pinDrawable(pinColor), null, null, null)
+                    val siteIcon = if (iconHost.isEmpty()) null else
+                        SiteIcons.tile(this@MainActivity, SiteIcons.hostOf(iconHost), (22 * density).toInt(), 5 * density)
+                    setCompoundDrawablesRelative(siteIcon ?: pinDrawable(pinColor), null, null, null)
                     setPadding((18 * density).toInt(), (12 * density).toInt(), (12 * density).toInt(), (12 * density).toInt())
                     setBackgroundColor(if (selected) Color.parseColor("#1F4A52") else Color.TRANSPARENT)
                     setOnClickListener {
@@ -13474,7 +13712,7 @@ class MainActivity : AppCompatActivity() {
             row("Tracker error", infos.count { it.error }, TRACKER_ERROR_KEY, Color.parseColor("#EF5350"))
             row("Warning", infos.count { it.warning }, TRACKER_WARNING_KEY, Color.parseColor("#FFA726"))
             for ((host, n) in counts) {
-                row(host, n, host, Color.parseColor("#42A5F5"))
+                row(host, n, host, Color.parseColor("#42A5F5"), host)
             }
 
             if (infos.isEmpty()) {
@@ -16742,6 +16980,266 @@ private class IconDialogBuilder(context: android.content.Context) :
     }
 }
 
+
+// Pull down from the top of a screen to refresh, like in a browser. A small
+// round arrow and a label open under the top bar while pulling ("Pull to
+// refresh", then "Release to refresh"); after letting go a spinner and
+// "Refreshing..." stay until onRefresh calls finish. It only starts when the
+// list is already scrolled to the very top, so normal scrolling is unchanged.
+private class PullRefreshLayout(
+    context: android.content.Context,
+    private val scroll: android.widget.ScrollView,
+    private val bg: Int,
+    private val onRefresh: (finish: () -> Unit) -> Unit
+) : LinearLayout(context) {
+
+    private val d = resources.displayMetrics.density
+    private val maxPull = (96 * d).toInt()
+    private val threshold = (64 * d).toInt()
+    private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+
+    private val header = LinearLayout(context)
+    private val arrow = TextView(context)
+    private val spinner = android.widget.ProgressBar(
+        context, null, android.R.attr.progressBarStyleSmall
+    )
+    private val label = TextView(context)
+
+    private var startX = 0f
+    private var startY = 0f
+    private var pulling = false
+    private var refreshing = false
+    private var headerHeight = 0
+    private var animator: android.animation.ValueAnimator? = null
+
+    init {
+        orientation = VERTICAL
+        setBackgroundColor(bg)
+
+        header.orientation = VERTICAL
+        header.gravity = android.view.Gravity.CENTER
+        header.clipChildren = true
+
+        val chip = android.widget.FrameLayout(context).apply {
+            background = android.graphics.drawable.GradientDrawable().apply {
+                shape = android.graphics.drawable.GradientDrawable.OVAL
+                setColor(Color.parseColor("#ECEFF4"))
+            }
+        }
+        arrow.apply {
+            textSize = 18f
+            setTextColor(bg)
+            gravity = android.view.Gravity.CENTER
+            text = "\u2193"
+        }
+        spinner.apply {
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(bg)
+            visibility = android.view.View.GONE
+        }
+        val chipSize = (34 * d).toInt()
+        chip.addView(
+            arrow,
+            android.widget.FrameLayout.LayoutParams(chipSize, chipSize)
+        )
+        chip.addView(
+            spinner,
+            android.widget.FrameLayout.LayoutParams(
+                (22 * d).toInt(), (22 * d).toInt(), android.view.Gravity.CENTER
+            )
+        )
+        label.apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#D0D8E8"))
+            text = "Pull to refresh"
+            setPadding(0, (4 * d).toInt(), 0, 0)
+        }
+        header.addView(chip, LinearLayout.LayoutParams(chipSize, chipSize))
+        header.addView(
+            label,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        )
+
+        addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0))
+        addView(scroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+    }
+
+    private fun setHeaderHeight(h: Int) {
+        headerHeight = h
+        val lp = header.layoutParams
+        lp.height = h
+        header.layoutParams = lp
+    }
+
+    private fun animateTo(target: Int, then: () -> Unit = {}) {
+        animator?.cancel()
+        val a = android.animation.ValueAnimator.ofInt(headerHeight, target)
+        a.duration = 180
+        a.addUpdateListener { setHeaderHeight(it.animatedValue as Int) }
+        a.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                then()
+            }
+        })
+        animator = a
+        a.start()
+    }
+
+    private fun showHint(ready: Boolean) {
+        arrow.text = if (ready) "\u2191" else "\u2193"
+        label.text = if (ready) "Release to refresh" else "Pull to refresh"
+    }
+
+    private fun startRefreshing() {
+        refreshing = true
+        arrow.visibility = android.view.View.GONE
+        spinner.visibility = android.view.View.VISIBLE
+        label.text = "Refreshing..."
+        animateTo(threshold)
+        var finished = false
+        onRefresh {
+            post {
+                if (!finished) {
+                    finished = true
+                    animateTo(0) {
+                        refreshing = false
+                        spinner.visibility = android.view.View.GONE
+                        arrow.visibility = android.view.View.VISIBLE
+                        showHint(false)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onInterceptTouchEvent(ev: android.view.MotionEvent): Boolean {
+        if (refreshing) return false
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_DOWN -> {
+                startX = ev.x
+                startY = ev.y
+                pulling = false
+            }
+            android.view.MotionEvent.ACTION_MOVE -> {
+                val dy = ev.y - startY
+                val dx = ev.x - startX
+                if (!pulling && dy > slop && dy > Math.abs(dx) &&
+                    !scroll.canScrollVertically(-1)
+                ) {
+                    pulling = true
+                    startY = ev.y
+                    animator?.cancel()
+                    showHint(false)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(ev: android.view.MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            android.view.MotionEvent.ACTION_MOVE -> if (pulling) {
+                val pull = ((ev.y - startY) * 0.5f).toInt().coerceIn(0, maxPull)
+                setHeaderHeight(pull)
+                showHint(pull >= threshold)
+                return true
+            }
+            android.view.MotionEvent.ACTION_UP,
+            android.view.MotionEvent.ACTION_CANCEL -> if (pulling) {
+                pulling = false
+                if (ev.actionMasked == android.view.MotionEvent.ACTION_UP && headerHeight >= threshold) {
+                    startRefreshing()
+                } else {
+                    animateTo(0)
+                }
+                return true
+            }
+        }
+        return pulling || super.onTouchEvent(ev)
+    }
+}
+
+// The Auto-download switch on the RSS feed cards, drawn in the colours of the
+// current theme: an outlined pill (the same outline the cards have) with ON /
+// OFF written inside. ON is a lighter shade of the theme's card colour with a
+// bright outline and a white knob, OFF is a dark track with a light knob. While it is pressed the
+// outline gets brighter and thicker, the track lighter and the knob larger,
+// like the pressed colours of the other buttons.
+private class ThemedSwitchView(
+    context: android.content.Context,
+    private val checked: Boolean,
+    private val bg: Int,
+    private val card: Int,
+    private val outline: Int,
+    private val pressedOutline: Int
+) : android.view.View(context) {
+
+    private val d = resources.displayMetrics.density
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val rect = android.graphics.RectF()
+    private val onTrack = androidx.core.graphics.ColorUtils.blendARGB(card, Color.WHITE, 0.30f)
+    private val onText = androidx.core.graphics.ColorUtils.blendARGB(bg, Color.BLACK, 0.20f)
+    private val onLine = androidx.core.graphics.ColorUtils.blendARGB(card, Color.WHITE, 0.85f)
+    private val offTrack = androidx.core.graphics.ColorUtils.blendARGB(bg, Color.BLACK, 0.35f)
+
+    init {
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Auto-download " + if (checked) "on" else "off"
+    }
+
+    override fun setPressed(pressed: Boolean) {
+        super.setPressed(pressed)
+        invalidate()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        setMeasuredDimension((64 * d).toInt(), (34 * d).toInt())
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val down = isPressed
+        val lineW = (if (down) 3f else 2f) * d
+
+        val track = when {
+            !checked -> offTrack
+            down -> androidx.core.graphics.ColorUtils.blendARGB(onTrack, Color.WHITE, 0.25f)
+            else -> onTrack
+        }
+        val line = when {
+            checked && down -> Color.WHITE
+            checked -> onLine
+            down -> pressedOutline
+            else -> outline
+        }
+
+        rect.set(lineW / 2, lineW / 2, w - lineW / 2, h - lineW / 2)
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.color = track
+        canvas.drawRoundRect(rect, h / 2, h / 2, paint)
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = lineW
+        paint.color = line
+        canvas.drawRoundRect(rect, h / 2, h / 2, paint)
+
+        val margin = 5 * d
+        val knobR = (if (down) 13f else 12f) * d
+        val cx = if (checked) w - margin - 12 * d else margin + 12 * d
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.color = if (checked) Color.WHITE else outline
+        canvas.drawCircle(cx, h / 2, knobR, paint)
+
+        paint.color = if (checked) onText else outline
+        paint.textSize = 11f * d
+        paint.isFakeBoldText = true
+        paint.textAlign = android.graphics.Paint.Align.CENTER
+        val textX = if (checked) 18 * d else w - 18 * d
+        val textY = h / 2 - (paint.ascent() + paint.descent()) / 2
+        canvas.drawText(if (checked) "ON" else "OFF", textX, textY, paint)
+    }
+}
 
 // Big tick box used by the Execution Log rows: a rounded teal box with a
 // check mark when ticked, an empty outlined box when not. The extra width

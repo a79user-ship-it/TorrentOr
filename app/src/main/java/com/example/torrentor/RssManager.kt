@@ -179,6 +179,21 @@ object RssManager {
         }
     }
 
+    // Clears the "Added" marks of a feed, so its items show as not added and
+    // can be added again. The "already seen" list is left alone, so
+    // auto-download does not pick the old items up by itself.
+    fun forgetAdded(context: Context, feed: String) {
+        val app = context.applicationContext
+        synchronized(seenLock) {
+            app.getSharedPreferences(PREFS_ADDED, Context.MODE_PRIVATE)
+                .edit()
+                .remove("added_$feed")
+                .commit()
+        }
+        AppLog.init(app)
+        AppLog.info("RSS: added marks cleared for $feed")
+    }
+
     // ------------------------------------------------ per-feed information
 
     // The feed's own title when it has been read, otherwise the web address.
@@ -421,6 +436,36 @@ object RssManager {
      * "Add all" button is for the existing ones.) If the feed has not been
      * fetched yet, the first fetch is used as that starting point.
      */
+    // The items already in the feed's list that pass its filter and have not
+    // been added to the downloads yet. Used by "Also add the items already in
+    // the list" when auto-download is turned on.
+    fun existingToAdd(context: Context, feed: String): List<RssItem> {
+        val app = context.applicationContext
+        val items = loadItems(app, feed)
+        val added = addedKeys(app, feed)
+        val filter = loadFilter(app, feed)
+        val regex = loadFilterIsRegex(app, feed)
+        return items.filter { !isAdded(added, it) && matchesFilter(it.title, filter, regex) }
+    }
+
+    // Adds those items in the background. Returns how many were started.
+    fun addExistingItems(context: Context, feed: String): Int {
+        val app = context.applicationContext
+        val list = existingToAdd(app, feed)
+        if (list.isEmpty()) return 0
+        Thread {
+            AppLog.init(app)
+            AppLog.info("RSS: $feed - adding ${list.size} existing item(s)")
+            var added = 0
+            var failed = 0
+            for (item in list) {
+                if (addItem(app, feed, item) == null) added++ else failed++
+            }
+            AppLog.info("RSS: $feed - existing items finished, $added added, $failed failed")
+        }.start()
+        return list.size
+    }
+
     fun setAutoDownload(context: Context, feed: String, enabled: Boolean) {
         val app = context.applicationContext
 
@@ -1284,5 +1329,289 @@ object RssManager {
         }
 
         return "Size: $text"
+    }
+}
+
+/**
+ * Website icons (favicons) for the RSS feed cards and the Tracker Host list.
+ *
+ * An icon is downloaded once per site, scaled down and kept on the phone, so
+ * the lists load fast and work offline. A site without an icon (many
+ * trackers are plain servers with no web page) is remembered for three days
+ * and shows the normal generic icon meanwhile.
+ */
+object SiteIcons {
+    private const val MAX_PX = 96
+    private const val RETRY_MS = 3L * 24 * 60 * 60 * 1000
+
+    private val versionCounter = java.util.concurrent.atomic.AtomicInteger(0)
+
+    // Goes up every time a new icon is saved, so a list can tell it should
+    // redraw to show it.
+    fun version(): Int = versionCounter.get()
+
+    private val memory = java.util.concurrent.ConcurrentHashMap<String, android.graphics.Bitmap>()
+    private val pending = java.util.Collections.synchronizedSet(HashSet<String>())
+    private val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+
+    // The host of a feed or tracker address, or "" when it should not get an
+    // icon (no address, an IP address, a name without a dot).
+    fun hostOf(address: String): String {
+        var text = address.trim()
+        val scheme = text.indexOf("://")
+        if (scheme >= 0) text = text.substring(scheme + 3)
+        text = text.substringBefore('/').substringBefore('?').substringBefore('#')
+        text = text.substringAfterLast('@').substringBefore(':').lowercase().trim('.')
+        if (text.isEmpty() || !text.contains('.')) return ""
+        if (!Regex("^[a-z0-9.-]+$").matches(text)) return ""
+        if (Regex("^[0-9.]+$").matches(text)) return ""
+        if (text.endsWith(".local") || text.endsWith(".lan") || text.endsWith(".onion") || text.endsWith(".i2p")) return ""
+        return text
+    }
+
+    private fun dir(context: Context): File {
+        val d = File(context.applicationContext.filesDir, "site_icons")
+        if (!d.exists()) d.mkdirs()
+        return d
+    }
+
+    private fun file(context: Context, host: String) = File(dir(context), host + ".png")
+    private fun marker(context: Context, host: String) = File(dir(context), host + ".none")
+
+    // The host itself, then its parent names ("tracker.example.org" ->
+    // "example.org"), at most three tries.
+    private fun candidates(host: String): List<String> {
+        val labels = host.split('.')
+        val out = ArrayList<String>()
+        var i = 0
+        while (i <= labels.size - 2 && out.size < 3) {
+            val rest = labels.subList(i, labels.size)
+            val shortSuffix = rest.size == 2 && rest[1].length == 2 &&
+                rest[0] in setOf("co", "com", "org", "net", "gov", "edu", "ac", "or", "ne")
+            if (!shortSuffix) out.add(rest.joinToString("."))
+            i++
+        }
+        return out
+    }
+
+    // The saved icon, or null. When there is none yet (and a recent attempt
+    // has not already failed) a download starts in the background.
+    fun cached(context: Context, host: String): android.graphics.Bitmap? {
+        if (host.isEmpty()) return null
+        memory[host]?.let { return it }
+        val f = file(context, host)
+        if (f.exists()) {
+            val bmp = try {
+                android.graphics.BitmapFactory.decodeFile(f.absolutePath)
+            } catch (_: Throwable) {
+                null
+            }
+            if (bmp != null) {
+                memory[host] = bmp
+                return bmp
+            }
+        }
+        startFetch(context, host)
+        return null
+    }
+
+    // The saved icon as PNG bytes for the Web UI. Waits for a download that
+    // is needed, up to about eight seconds; null when the site has no icon.
+    fun pngBytes(context: Context, host: String): ByteArray? {
+        if (host.isEmpty()) return null
+        val f = file(context, host)
+        if (!f.exists()) {
+            val m = marker(context, host)
+            if (m.exists() && System.currentTimeMillis() - m.lastModified() < RETRY_MS) return null
+            fetchNow(context, host)
+        }
+        return try {
+            if (f.exists()) f.readBytes() else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun startFetch(context: Context, host: String) {
+        val m = marker(context, host)
+        if (m.exists() && System.currentTimeMillis() - m.lastModified() < RETRY_MS) return
+        if (!pending.add(host)) return
+        val app = context.applicationContext
+        try {
+            pool.execute {
+                try {
+                    fetchNow(app, host)
+                } catch (_: Throwable) {
+                } finally {
+                    pending.remove(host)
+                }
+            }
+        } catch (_: Throwable) {
+            pending.remove(host)
+        }
+    }
+
+    private fun fetchNow(context: Context, host: String) {
+        val app = context.applicationContext
+        for (c in candidates(host)) {
+            val bmp = try {
+                downloadIcon(c)
+            } catch (_: Throwable) {
+                null
+            }
+            if (bmp != null) {
+                try {
+                    val big = maxOf(bmp.width, bmp.height)
+                    val shown = if (big > MAX_PX) {
+                        val scale = MAX_PX.toFloat() / big
+                        android.graphics.Bitmap.createScaledBitmap(
+                            bmp,
+                            maxOf(1, (bmp.width * scale).toInt()),
+                            maxOf(1, (bmp.height * scale).toInt()),
+                            true
+                        )
+                    } else bmp
+                    val tmp = File(dir(app), "$host.tmp")
+                    java.io.FileOutputStream(tmp).use {
+                        shown.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+                    }
+                    val target = file(app, host)
+                    if (target.exists()) target.delete()
+                    tmp.renameTo(target)
+                    memory[host] = shown
+                    marker(app, host).delete()
+                    versionCounter.incrementAndGet()
+                    return
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        // Nothing found: remember it, so the lists do not keep trying.
+        try {
+            val m = marker(app, host)
+            m.writeText("none")
+            m.setLastModified(System.currentTimeMillis())
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun open(url: String): HttpURLConnection {
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.connectTimeout = 6000
+        conn.readTimeout = 6000
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty(
+            "User-Agent",
+            "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36"
+        )
+        return conn
+    }
+
+    private fun readLimited(conn: HttpURLConnection, limit: Int): ByteArray? {
+        if (conn.responseCode !in 200..299) return null
+        val out = java.io.ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        conn.inputStream.use { input ->
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                out.write(buf, 0, n)
+                if (out.size() > limit) return null
+            }
+        }
+        return out.toByteArray()
+    }
+
+    private fun decode(bytes: ByteArray?): android.graphics.Bitmap? {
+        if (bytes == null || bytes.size < 16) return null
+        val bmp: android.graphics.Bitmap = (try {
+            android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        } catch (_: Throwable) {
+            null
+        }) ?: return null
+        return if (bmp.width >= 8 && bmp.height >= 8) bmp else null
+    }
+
+    // Tries /favicon.ico first, then the icon the home page points to.
+    private fun downloadIcon(site: String): android.graphics.Bitmap? {
+        val direct = try {
+            val conn = open("https://$site/favicon.ico")
+            try {
+                decode(readLimited(conn, 512 * 1024))
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+        if (direct != null) return direct
+
+        val html: String = (try {
+            val conn = open("https://$site/")
+            try {
+                val bytes = readLimited(conn, 200 * 1024)
+                if (bytes == null) null else String(bytes, Charsets.UTF_8)
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            null
+        }) ?: return null
+
+        val base = "https://$site/"
+        for (tag in Regex("<link\\b[^>]*>", RegexOption.IGNORE_CASE).findAll(html)) {
+            val t = tag.value
+            val rel = Regex("rel\\s*=\\s*[\"']([^\"']*)[\"']", RegexOption.IGNORE_CASE)
+                .find(t)?.groupValues?.get(1)?.lowercase() ?: continue
+            if (!rel.contains("icon")) continue
+            val href = Regex("href\\s*=\\s*[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+                .find(t)?.groupValues?.get(1) ?: continue
+            val resolved = try {
+                URL(URL(base), href).toString()
+            } catch (_: Throwable) {
+                continue
+            }
+            if (!resolved.startsWith("https://")) continue
+            val bmp = try {
+                val conn = open(resolved)
+                try {
+                    decode(readLimited(conn, 512 * 1024))
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            if (bmp != null) return bmp
+        }
+        return null
+    }
+
+    // The icon as a small rounded picture on a light tile, so dark icons
+    // stay visible on the dark app background. Null when there is no icon.
+    fun tile(
+        context: Context,
+        host: String,
+        sizePx: Int,
+        radiusPx: Float
+    ): android.graphics.drawable.Drawable? {
+        val icon = cached(context, host) ?: return null
+        val out = android.graphics.Bitmap.createBitmap(sizePx, sizePx, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+        paint.color = android.graphics.Color.parseColor("#ECEFF4")
+        canvas.drawRoundRect(android.graphics.RectF(0f, 0f, sizePx.toFloat(), sizePx.toFloat()), radiusPx, radiusPx, paint)
+        val inset = sizePx * 0.14f
+        val box = sizePx - 2 * inset
+        val scale = minOf(box / icon.width, box / icon.height)
+        val w = icon.width * scale
+        val h = icon.height * scale
+        val left = (sizePx - w) / 2f
+        val top = (sizePx - h) / 2f
+        val bitmapPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG)
+        canvas.drawBitmap(icon, null, android.graphics.RectF(left, top, left + w, top + h), bitmapPaint)
+        val d = android.graphics.drawable.BitmapDrawable(context.resources, out)
+        d.setBounds(0, 0, sizePx, sizePx)
+        return d
     }
 }

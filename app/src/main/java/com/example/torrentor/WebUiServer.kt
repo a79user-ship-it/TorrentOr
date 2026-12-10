@@ -565,6 +565,12 @@ object WebUiServer {
                 method == "POST" && path == "/api/rss/set_auto" ->
                     handleRssSetAuto(context, String(bodyBytes, StandardCharsets.UTF_8), output)
 
+                method == "POST" && path == "/api/rss/add_existing" ->
+                    handleRssAddExisting(context, String(bodyBytes, StandardCharsets.UTF_8), output)
+
+                method == "POST" && path == "/api/rss/forget_added" ->
+                    handleRssForgetAdded(context, String(bodyBytes, StandardCharsets.UTF_8), output)
+
                 method == "GET" && path == "/api/rss/items" ->
                     handleRssItems(context, parseQueryParam(query, "feed"), output)
 
@@ -660,6 +666,10 @@ object WebUiServer {
 
                 method == "GET" && path == "/api/tracker_hosts" ->
                     handleTrackerHosts(output)
+
+                // Website icon of a feed or tracker host (saved on the phone).
+                method == "GET" && path == "/api/siteicon" ->
+                    handleSiteIcon(context, parseQueryParam(query, "host"), output)
 
                 method == "GET" && path == "/api/torrent_webseeds" ->
                     handleTorrentWebSeeds(parseQueryParam(query, "index")?.toIntOrNull(), output)
@@ -1661,7 +1671,8 @@ object WebUiServer {
             json.append("\"customTitle\":").append(jsonString(RssManager.loadCustomTitle(context, feed))).append(",")
             json.append("\"filter\":").append(jsonString(RssManager.loadFilter(context, feed))).append(",")
             json.append("\"filterRegex\":").append(RssManager.loadFilterIsRegex(context, feed)).append(",")
-            json.append("\"itemCount\":").append(items.size)
+            json.append("\"itemCount\":").append(items.size).append(",")
+            json.append("\"pendingCount\":").append(RssManager.existingToAdd(context, feed).size)
             json.append("}")
         }
         json.append("]")
@@ -1818,6 +1829,26 @@ object WebUiServer {
 
         RssManager.setAutoDownload(context, feed, enabled)
         sendJson(output, "{\"ok\":true}")
+    }
+
+    private fun handleRssForgetAdded(context: Context, body: String, output: OutputStream) {
+        val feed = (extractJsonStringField(body, "feed") ?: "").trim()
+        if (feed.isBlank()) {
+            sendJson(output, "{\"ok\":false,\"error\":\"missing feed\"}")
+            return
+        }
+        RssManager.forgetAdded(context, feed)
+        sendJson(output, "{\"ok\":true}")
+    }
+
+    private fun handleRssAddExisting(context: Context, body: String, output: OutputStream) {
+        val feed = (extractJsonStringField(body, "feed") ?: "").trim()
+        if (feed.isBlank()) {
+            sendJson(output, "{\"ok\":false,\"error\":\"missing feed\"}")
+            return
+        }
+        val started = RssManager.addExistingItems(context, feed)
+        sendJson(output, "{\"ok\":true,\"count\":$started}")
     }
 
     private fun handleRssItems(context: Context, feed: String?, output: OutputStream) {
@@ -2800,6 +2831,24 @@ object WebUiServer {
         Regex("^[A-Za-z][A-Za-z0-9+.-]*://(?:[^/@]*@)?(\\[[^\\]]+\\]|[^/:?#]+)")
     @Volatile private var trackerHostsJson: String = ""
     @Volatile private var trackerHostsStamp: Long = 0L
+
+    private fun handleSiteIcon(context: Context, host: String?, output: OutputStream) {
+        val clean = SiteIcons.hostOf(host ?: "")
+        val bytes = if (clean.isEmpty()) null else SiteIcons.pngBytes(context, clean)
+        if (bytes == null) {
+            sendNotFound(output)
+            return
+        }
+        val header = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: image/png\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "Cache-Control: max-age=86400\r\n" +
+                "Connection: close\r\n" +
+                "\r\n"
+        output.write(header.toByteArray(StandardCharsets.UTF_8))
+        output.write(bytes)
+        output.flush()
+    }
 
     private fun handleTrackerHosts(output: OutputStream) {
         val now = System.currentTimeMillis()
@@ -4585,6 +4634,25 @@ object WebUiServer {
   .trkRow .nm { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .trkRow .ct { color: #9AA4B2; }
   .trkRow svg { flex: none; }
+  .siteIco { position: relative; display: inline-flex; flex: none; align-items: center; justify-content: center; }
+  .siteIco svg { width: 70%; height: 70%; }
+  .siteIco img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; padding: 14%; object-fit: contain; background: #ECEFF4; border-radius: 22%; opacity: 0; }
+  .siteIco img.ok { opacity: 1; }
+  .rssAutoRow { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 10px; font-size: 14px; cursor: pointer; }
+  .swt { width: 64px; height: 34px; border-radius: 17px; box-sizing: border-box; background: #0F141C; border: 2px solid #8A93A6; position: relative; flex: none; transition: background 0.15s, border-color 0.15s; }
+  .swt b { position: absolute; top: 0; bottom: 0; right: 9px; display: flex; align-items: center; font-size: 11px; font-weight: 600; color: #8A93A6; }
+  .swt i { position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #8A93A6; transition: left 0.15s, width 0.1s, height 0.1s, top 0.1s; }
+  .swt.on { background: #67C1B8; border-color: #D4F3EF; }
+  .swt.on b { right: auto; left: 10px; color: #0F3B37; }
+  .swt.on i { left: 33px; background: #FFFFFF; }
+  .rssAutoRow:active .swt { border-width: 3px; border-color: #FFFFFF; }
+  .rssAutoRow:active .swt i { width: 26px; height: 26px; top: 1px; }
+  .rssAutoRow:active .swt.on { background: #85CEC6; }
+  .rssAutoRow:active .swt.on i { left: 31px; }
+  .rssHead { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+  .rssHead .rssTxt { flex: 1; min-width: 0; }
+  .rssHead .rssTxt .name { margin-bottom: 2px; }
+  .rssHead .rssTxt .meta { margin-bottom: 0; }
 
 </style>
 </head>
@@ -5979,6 +6047,32 @@ function trackerMatches(t) {
   return info.h.indexOf(trackerFilter) !== -1;
 }
 
+// Website icon on top of a fallback picture. The icon is fetched by the app
+// (saved on the phone); if the site has none the image is removed and the
+// fallback stays.
+const siteOk = {};
+function siteIcon(host, size, fallback) {
+  if (!host || String(host).indexOf('.') < 0) return fallback;
+  const ok = siteOk[host] ? ' ok' : '';
+  return '<span class="siteIco" style="width:' + size + 'px;height:' + size + 'px;">' + fallback +
+    '<img class="siteImg' + ok + '" data-host="' + escapeHtml(host) + '" alt="" src="/api/siteicon?host=' + encodeURIComponent(host) + '"></span>';
+}
+document.addEventListener('load', function(e) {
+  const t = e.target;
+  if (t && t.classList && t.classList.contains('siteImg')) {
+    t.classList.add('ok');
+    siteOk[t.getAttribute('data-host')] = true;
+  }
+}, true);
+document.addEventListener('error', function(e) {
+  const t = e.target;
+  if (t && t.classList && t.classList.contains('siteImg')) t.remove();
+}, true);
+function rssHostOf(url) {
+  const m = /^[a-z][a-z0-9+.-]*:\/\/(?:[^\/@]*@)?([^\/:?#]+)/i.exec(String(url || '').trim());
+  return m ? m[1].toLowerCase() : '';
+}
+
 function trkPin(color) {
   return '<svg width="18" height="18" viewBox="0 0 24 24"><path fill="' + color + '" d="M12 2a7 7 0 0 0-7 7c0 5 7 13 7 13s7-8 7-13a7 7 0 0 0-7-7zm0 9.5A2.5 2.5 0 1 1 12 6.500a2.5 2.5 0 0 1 0 5z"/></svg>';
 }
@@ -6011,16 +6105,16 @@ function renderTrackerPanel() {
     document.getElementById('trkBtn').classList.remove('on');
     render(lastTorrents);
   }
-  function row(key, color, label, n) {
+  function row(key, color, label, n, iconHost) {
     const sel = (trackerFilter === key) || (key === null && !trackerFilter);
     return '<div class="trkRow' + (sel ? ' sel' : '') + '" data-key="' + (key === null ? '' : escapeHtml(key)) + '">' +
-      trkPin(color) + '<span class="nm">' + escapeHtml(label) + '</span><span class="ct">(' + n + ')</span></div>';
+      (iconHost ? siteIcon(iconHost, 22, trkPin(color)) : trkPin(color)) + '<span class="nm">' + escapeHtml(label) + '</span><span class="ct">(' + n + ')</span></div>';
   }
   let html = row(null, '#CFD8DC', 'All', counts.all) +
     row('#trackerless', '#78909C', 'Trackerless', counts.none) +
     row('#error', '#EF5350', 'Tracker error', counts.err) +
     row('#warning', '#FFA726', 'Warning', counts.warn);
-  Object.keys(hosts).sort().forEach(function(h) { html += row(h, '#42A5F5', h, hosts[h]); });
+  Object.keys(hosts).sort().forEach(function(h) { html += row(h, '#42A5F5', h, hosts[h], h); });
   document.getElementById('trkRows').innerHTML = html;
 }
 
@@ -7859,10 +7953,12 @@ function renderRssFeeds() {
     // A tap anywhere on the card opens the feed; press and hold gives the
     // small menu. The buttons keep their own taps.
     return '<div class="card rssCard" data-rss-index="' + i + '" style="cursor:pointer;">' +
-      '<div class="name">' + escapeHtml(f.title) + '</div>' +
-      '<div class="meta" style="word-break:break-all;">' + escapeHtml(f.feed) + '</div>' +
-      '<div class="meta">' + f.itemCount + ' item(s) &bull; Auto-download: ' + (f.autoDownload ? 'On' : 'Off') +
-        ' &bull; updated ' + escapeHtml(last) + '</div>' +
+      '<div class="rssHead">' + siteIcon(rssHostOf(f.feed), 44, iconSvg('rss')) +
+        '<div class="rssTxt"><div class="name">' + escapeHtml(f.title) + '</div>' +
+        '<div class="meta" style="word-break:break-all;">' + escapeHtml(f.feed) + '</div></div></div>' +
+      '<div class="meta">' + f.itemCount + ' item(s) &bull; updated ' + escapeHtml(last) + '</div>' +
+      '<div class="rssAutoRow" data-rss-auto="' + i + '"><span>Auto-download</span>' +
+        '<span class="swt' + (f.autoDownload ? ' on' : '') + '"><b>' + (f.autoDownload ? 'ON' : 'OFF') + '</b><i></i></span></div>' +
       '<div class="actions">' +
         '<button class="secondary" onclick="event.stopPropagation();rssOpenFeed(' + i + ')">Open</button>' +
         '<button class="secondary" onclick="event.stopPropagation();rssRefreshFeed(' + i + ')">' + iconSvg('refresh') + 'Refresh</button>' +
@@ -7887,6 +7983,7 @@ function renderRssFeeds() {
     if (!e.target || !e.target.closest) return null;
     const feedList = document.getElementById('rssFeedList');
     const itemList = document.getElementById('rssFeedItems');
+    if (e.target.closest('.rssAutoRow')) return null;
     const card = e.target.closest('.rssCard');
     if (card && feedList && feedList.contains(card)) return { kind: 'feed', el: card };
     const row = e.target.closest('.rssItemRow');
@@ -7926,11 +8023,87 @@ function renderRssFeeds() {
 
   document.getElementById('rssFeedList').addEventListener('click', function(e) {
     if (Date.now() < rssSuppressClickUntil) return;
+    const auto = e.target.closest ? e.target.closest('.rssAutoRow') : null;
+    if (auto) {
+      rssCardAuto(Number(auto.getAttribute('data-rss-auto')));
+      return;
+    }
     const card = e.target.closest ? e.target.closest('.rssCard') : null;
     if (!card) return;
     rssOpenFeed(Number(card.getAttribute('data-rss-index')));
   });
 })();
+
+// The "turn on auto-download" question, with the box that also adds the items
+// already in the list. applyFn(alsoExisting) does the work.
+function rssAutoOnBox(f, applyFn) {
+  const refreshOff = document.getElementById('rssIntervalSelect').value === '0';
+  webBox('Auto-download new items?', null, '',
+    'Every new item that appears in this feed from now on is added to your downloads automatically. ' +
+    'Items already in the feed are not added unless you tick the box below.' +
+    (refreshOff ? ' Auto refresh is Off, so new items are only found when you tap Refresh now.' : '') +
+    ' ' + f.feed,
+    'Turn on',
+    async function() {
+      const chk = document.getElementById('webAutoExisting');
+      await applyFn(!!(chk && chk.checked));
+      return true;
+    });
+  const n = f.pendingCount || 0;
+  if (n > 0) {
+    const ov = document.getElementById('webBoxOverlay');
+    const box = ov ? ov.firstChild : null;
+    if (box && box.lastChild) {
+      const wrap = document.createElement('label');
+      wrap.style.cssText = 'display:flex;align-items:center;gap:10px;background:#2C2E33;padding:10px 12px;margin-top:12px;cursor:pointer;font-size:14px;';
+      wrap.innerHTML = '<input type="checkbox" id="webAutoExisting" style="width:20px;height:20px;margin:0;flex:none;"><span>' + (n === f.itemCount ? 'Also add the ' + n + ' item(s) already in the list' : 'Also add the ' + n + ' of the ' + f.itemCount + ' item(s) already in the list') + '</span>';
+      const note = document.createElement('div');
+      note.style.cssText = 'font-size:12px;color:#9AA4B2;margin-top:6px;';
+      note.textContent = 'Only items that match the feed filter. Items you already added are skipped.';
+      box.insertBefore(wrap, box.lastChild);
+      box.insertBefore(note, box.lastChild);
+    }
+  }
+}
+
+async function rssAddExistingNow(feed) {
+  try {
+    await api('/api/rss/add_existing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ feed: feed })
+    });
+  } catch (e) {}
+}
+
+// The Auto-download switch on a feed card. Asks first, both ways; the switch
+// only changes when the question is confirmed.
+function rssCardAuto(i) {
+  const f = rssFeeds[i];
+  if (!f) return;
+  const turnOn = !f.autoDownload;
+
+  async function apply(alsoExisting) {
+    try {
+      await api('/api/rss/set_auto', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ feed: f.feed, enabled: turnOn ? 'true' : 'false' })
+      });
+    } catch (e) {}
+    if (turnOn && alsoExisting) await rssAddExistingNow(f.feed);
+    await loadRssFeeds();
+  }
+
+  if (turnOn) {
+    rssAutoOnBox(f, apply);
+  } else {
+    webBox('Turn off auto-download?', null, '',
+      'New items in this feed will no longer be added to your downloads automatically. ' + f.feed,
+      'Turn off',
+      async function() { await apply(false); return true; });
+  }
+}
 
 // Press and hold a feed card: Refresh / Open / Edit / Remove (as in the app).
 function rssFeedMenu(i) {
@@ -7940,13 +8113,36 @@ function rssFeedMenu(i) {
     { label: 'Refresh', hint: '', icon: 'refresh' },
     { label: 'Open', hint: '', icon: 'folder' },
     { label: 'Edit', hint: '', icon: 'edit' },
+    { label: 'Forget added items', hint: '', icon: 'recheck' },
     { label: 'Remove', hint: '', icon: 'trashred' }
   ], function(which) {
     if (which === 0) rssRefreshFeed(i);
     else if (which === 1) rssOpenFeed(i);
     else if (which === 2) openRssEdit(f.feed);
-    else if (which === 3) rssConfirmRemove(f.feed);
+    else if (which === 3) rssConfirmForgetAdded(f.feed);
+    else if (which === 4) rssConfirmRemove(f.feed);
   });
+}
+
+// Clears the "Added" marks of a feed (after a question).
+function rssConfirmForgetAdded(feed) {
+  webBox('Forget added items?', null, '',
+    'The "Added" marks of this feed are cleared, so those items can be added again. ' +
+    'Auto-download will not download them by itself. Torrents already in your list are not touched. ' + feed,
+    'Forget',
+    async function() {
+      try {
+        await api('/api/rss/forget_added', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ feed: feed })
+        });
+      } catch (e) {}
+      delete rssItemsByFeed[feed];
+      await loadRssFeeds();
+      if (rssWindowFeed === feed) await rssToggleItemsReload(feed);
+      return true;
+    });
 }
 
 // Press and hold an item: open its page / copy its link.
@@ -8118,7 +8314,7 @@ function rssWindowToggleAuto() {
   if (k < 0) return;
   const f = rssFeeds[k];
 
-  async function setAuto(on) {
+  async function setAuto(on, alsoExisting) {
     try {
       await api('/api/rss/set_auto', {
         method: 'POST',
@@ -8126,6 +8322,7 @@ function rssWindowToggleAuto() {
         body: JSON.stringify({ feed: f.feed, enabled: on ? 'true' : 'false' })
       });
     } catch (e) {}
+    if (on && alsoExisting) await rssAddExistingNow(f.feed);
     await loadRssFeeds();
     rssWindowIdleStatus();
     document.getElementById('rssFeedStatus').textContent = 'Auto-download turned ' + (on ? 'on' : 'off');
@@ -8133,14 +8330,7 @@ function rssWindowToggleAuto() {
 
   if (f.autoDownload) { setAuto(false); return; }
 
-  const refreshOff = document.getElementById('rssIntervalSelect').value === '0';
-  webBox('Auto-download new items?', null, '',
-    'Every new item that appears in this feed from now on is added to your downloads automatically. ' +
-    'Items already in the feed are not added (use Add all for those).' +
-    (refreshOff ? ' Auto refresh is Off, so new items are only found when you tap Refresh now.' : '') +
-    ' ' + f.feed,
-    'Turn on',
-    async function() { await setAuto(true); return true; });
+  rssAutoOnBox(f, function(alsoExisting) { return setAuto(true, alsoExisting); });
 }
 
 function rssWindowRemove() {
