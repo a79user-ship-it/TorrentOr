@@ -9318,7 +9318,7 @@ function showUpdateDialog(titleText, subText, bodyEl, buttons, hero) {
   box.style.cssText = 'background:#3E4147;border:3px solid #8BC34A;padding:16px;width:100%;max-width:460px;max-height:92vh;display:flex;flex-direction:column;color:#fff;box-sizing:border-box;';
   if (hero) {
     const hd = document.createElement('div');
-    hd.style.cssText = 'background:linear-gradient(135deg,#7C4DDB,#26A69A);border:3px solid #000;border-radius:0;padding:12px 16px;';
+    hd.style.cssText = 'background:linear-gradient(90deg,#073F39,#157A6D 50%,#073F39);border:3px solid #000;border-radius:0;padding:12px 16px;';
     const ht = document.createElement('div');
     ht.textContent = titleText;
     ht.style.cssText = 'font-weight:bold;font-size:22px;color:#fff;';
@@ -9353,7 +9353,7 @@ function showUpdateDialog(titleText, subText, bodyEl, buttons, hero) {
     btn.type = 'button';
     btn.style.cssText = 'display:flex;align-items:center;justify-content:center;gap:12px;width:100%;height:54px;margin:0;' +
       'border-radius:0;border:3px solid #000;color:#fff;font-weight:700;font-size:16px;letter-spacing:1.2px;cursor:pointer;' +
-      'background:' + (b.purple ? 'linear-gradient(90deg,#A06CF0,#7C4DDB)' : '#17456F') + ';';
+      'background:' + (b.purple ? 'linear-gradient(90deg,#27B0A0,#1F9D8E)' : '#17456F') + ';';
     btn.innerHTML = iconSvg(b.icon) + escapeHtml(String(b.label).toUpperCase());
     const sv = btn.querySelector('svg');
     if (sv) { sv.style.width = '30px'; sv.style.height = '30px'; sv.style.flex = 'none'; sv.style.margin = '0'; }

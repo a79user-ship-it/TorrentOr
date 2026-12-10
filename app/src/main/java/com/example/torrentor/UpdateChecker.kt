@@ -258,8 +258,8 @@ object UpdateChecker {
         val fill = android.graphics.drawable.GradientDrawable(
             android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
             intArrayOf(
-                android.graphics.Color.parseColor("#A06CF0"),
-                android.graphics.Color.parseColor("#7C4DDB")
+                android.graphics.Color.parseColor("#27B0A0"),
+                android.graphics.Color.parseColor("#1F9D8E")
             )
         ).apply {
             cornerRadius = radius
@@ -333,10 +333,11 @@ object UpdateChecker {
             orientation = android.widget.LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             background = android.graphics.drawable.GradientDrawable(
-                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(
-                    android.graphics.Color.parseColor("#7C4DDB"),
-                    android.graphics.Color.parseColor("#26A69A")
+                    android.graphics.Color.parseColor("#073F39"),
+                    android.graphics.Color.parseColor("#157A6D"),
+                    android.graphics.Color.parseColor("#073F39")
                 )
             ).apply {
                 cornerRadius = 0f
@@ -547,10 +548,11 @@ object UpdateChecker {
         val hero = android.widget.LinearLayout(activity).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             background = android.graphics.drawable.GradientDrawable(
-                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
                 intArrayOf(
-                    android.graphics.Color.parseColor("#7C4DDB"),
-                    android.graphics.Color.parseColor("#26A69A")
+                    android.graphics.Color.parseColor("#073F39"),
+                    android.graphics.Color.parseColor("#157A6D"),
+                    android.graphics.Color.parseColor("#073F39")
                 )
             ).apply {
                 cornerRadius = 0f
