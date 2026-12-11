@@ -4639,16 +4639,20 @@ object WebUiServer {
   .siteIco img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; padding: 14%; object-fit: contain; background: #ECEFF4; border-radius: 22%; opacity: 0; }
   .siteIco img.ok { opacity: 1; }
   .rssAutoRow { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 10px; font-size: 14px; cursor: pointer; }
-  .swt { width: 64px; height: 34px; border-radius: 17px; box-sizing: border-box; background: #0F141C; border: 2px solid #8A93A6; position: relative; flex: none; transition: background 0.15s, border-color 0.15s; }
+  .swt { width: 64px; height: 34px; border-radius: 17px; box-sizing: border-box; background: #0F141C; border: 2px solid #8A93A6; position: relative; flex: none; transition: background 0.2s 0.7s, border-color 0.2s 0.7s, box-shadow 0.2s 0.7s; }
   .swt b { position: absolute; top: 0; bottom: 0; right: 9px; display: flex; align-items: center; font-size: 11px; font-weight: 600; color: #8A93A6; }
   .swt i { position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #8A93A6; transition: left 0.15s, width 0.1s, height 0.1s, top 0.1s; }
   .swt.on { background: #67C1B8; border-color: #D4F3EF; }
   .swt.on b { right: auto; left: 10px; color: #0F3B37; }
   .swt.on i { left: 33px; background: #FFFFFF; }
-  .rssAutoRow:active .swt { border-width: 3px; border-color: #FFFFFF; }
-  .rssAutoRow:active .swt i { width: 26px; height: 26px; top: 1px; }
-  .rssAutoRow:active .swt.on { background: #85CEC6; }
-  .rssAutoRow:active .swt.on i { left: 31px; }
+  .rssAutoRow:active .swt, .rssAutoRow.hold .swt { transition: background 0.1s, border-color 0.1s, box-shadow 0.1s; border-width: 3px; border-color: #FFFFFF; background: #8D98B0; box-shadow: 0 0 0 3px rgba(255,255,255,0.45); }
+  .rssAutoRow:active .swt b, .rssAutoRow.hold .swt b { color: #0F141C; }
+  .rssAutoRow:active .swt i, .rssAutoRow.hold .swt i { background: #FFFFFF; }
+  .rssAutoRow:active .swt i, .rssAutoRow.hold .swt i { width: 26px; height: 26px; top: 1px; }
+  .rssAutoRow:active .swt.on, .rssAutoRow.hold .swt.on { background: #052421; }
+  .rssAutoRow:active .swt.on b, .rssAutoRow.hold .swt.on b { color: #FFFFFF; }
+  .rssAutoRow:active .swt.on i, .rssAutoRow.hold .swt.on i { background: #FFFFFF; }
+  .rssAutoRow:active .swt.on i, .rssAutoRow.hold .swt.on i { left: 31px; }
   .rssHead { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
   .rssHead .rssTxt { flex: 1; min-width: 0; }
   .rssHead .rssTxt .name { margin-bottom: 2px; }
@@ -8025,6 +8029,14 @@ function renderRssFeeds() {
     if (Date.now() < rssSuppressClickUntil) return;
     const auto = e.target.closest ? e.target.closest('.rssAutoRow') : null;
     if (auto) {
+      // The pressed look stays on the switch while the confirm box is open.
+      auto.classList.add('hold');
+      const holdTimer = setInterval(function() {
+        if (!document.getElementById('webBoxOverlay')) {
+          clearInterval(holdTimer);
+          auto.classList.remove('hold');
+        }
+      }, 150);
       rssCardAuto(Number(auto.getAttribute('data-rss-auto')));
       return;
     }

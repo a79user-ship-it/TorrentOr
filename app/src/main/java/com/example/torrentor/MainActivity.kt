@@ -4359,7 +4359,11 @@ class MainActivity : AppCompatActivity() {
                 ).apply {
                     // Only the question changes it: the card is redrawn after.
                     setOnClickListener {
-                        toggleAutoDownload(feed, autoOn, true) { refreshUi() }
+                        // The pressed look stays until the box is closed.
+                        setHold(true)
+                        toggleAutoDownload(feed, autoOn, true, onClosed = { setHold(false) }) {
+                            refreshUi()
+                        }
                     }
                 }
                 val autoLabel = TextView(this).apply {
@@ -5456,6 +5460,7 @@ class MainActivity : AppCompatActivity() {
         feed: String,
         currentlyOn: Boolean,
         confirmOff: Boolean = false,
+        onClosed: () -> Unit = {},
         onDone: () -> Unit
     ) {
         if (currentlyOn) {
@@ -5477,6 +5482,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Turn off") { _, _ -> turnOff() }
+                .setOnDismissListener { onClosed() }
                 .show()
             return
         }
@@ -5528,6 +5534,7 @@ class MainActivity : AppCompatActivity() {
                         "\n\n$feed"
             )
             .setView(extra)
+            .setOnDismissListener { onClosed() }
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Turn on") { _, _ ->
                 RssManager.setAutoDownload(this, feed, true)
@@ -17188,31 +17195,73 @@ private class ThemedSwitchView(
         contentDescription = "Auto-download " + if (checked) "on" else "off"
     }
 
+    // The pressed look stays on screen for a little while after the finger
+    // lifts, so it is easy to see.
+    private var linger = false
+    private var hold = false
+    private val endLinger = Runnable { linger = false; invalidate() }
+
     override fun setPressed(pressed: Boolean) {
+        val was = isPressed
         super.setPressed(pressed)
+        removeCallbacks(endLinger)
+        if (pressed) {
+            linger = false
+        } else if (was) {
+            linger = true
+            postDelayed(endLinger, 700)
+        }
         invalidate()
     }
 
+    // Keeps the pressed look for as long as the confirm box is open.
+    fun setHold(on: Boolean) {
+        hold = on
+        invalidate()
+    }
+
+    override fun onDetachedFromWindow() {
+        removeCallbacks(endLinger)
+        super.onDetachedFromWindow()
+    }
+
+    // The switch itself is 64x34dp; 4dp of room is kept all round so the
+    // glow ring shown while pressed is not cut off.
+    private val pad = 4 * d
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension((64 * d).toInt(), (34 * d).toInt())
+        setMeasuredDimension((72 * d).toInt(), (42 * d).toInt())
     }
 
     override fun onDraw(canvas: android.graphics.Canvas) {
-        val w = width.toFloat()
-        val h = height.toFloat()
-        val down = isPressed
-        val lineW = (if (down) 3f else 2f) * d
+        val w = 64f * d
+        val h = 34f * d
+        val down = isPressed || linger || hold
+        canvas.save()
+        canvas.translate(pad, pad)
 
+        // Pressed look is bold: colours flip (ON gets a pale track with a
+        // dark track with white knob, OFF gets a lighter track with a white knob), the
+        // outline turns white and thick, and a soft white ring glows around.
+        val lineW = (if (down) 4f else 2f) * d
         val track = when {
-            !checked -> offTrack
-            down -> androidx.core.graphics.ColorUtils.blendARGB(onTrack, Color.WHITE, 0.25f)
-            else -> onTrack
+            checked && down -> androidx.core.graphics.ColorUtils.blendARGB(card, Color.BLACK, 0.75f)
+            checked -> onTrack
+            down -> androidx.core.graphics.ColorUtils.blendARGB(card, Color.WHITE, 0.55f)
+            else -> offTrack
         }
         val line = when {
-            checked && down -> Color.WHITE
+            down -> Color.WHITE
             checked -> onLine
-            down -> pressedOutline
             else -> outline
+        }
+
+        if (down) {
+            paint.style = android.graphics.Paint.Style.STROKE
+            paint.strokeWidth = 3f * d
+            paint.color = Color.argb(115, 255, 255, 255)
+            rect.set(-2.5f * d, -2.5f * d, w + 2.5f * d, h + 2.5f * d)
+            canvas.drawRoundRect(rect, (h + 5f * d) / 2, (h + 5f * d) / 2, paint)
         }
 
         rect.set(lineW / 2, lineW / 2, w - lineW / 2, h - lineW / 2)
@@ -17225,19 +17274,30 @@ private class ThemedSwitchView(
         canvas.drawRoundRect(rect, h / 2, h / 2, paint)
 
         val margin = 5 * d
-        val knobR = (if (down) 13f else 12f) * d
+        val knobR = (if (down) 12.5f else 12f) * d
         val cx = if (checked) w - margin - 12 * d else margin + 12 * d
         paint.style = android.graphics.Paint.Style.FILL
-        paint.color = if (checked) Color.WHITE else outline
+        paint.color = when {
+            checked -> Color.WHITE
+            down -> Color.WHITE
+            else -> outline
+        }
         canvas.drawCircle(cx, h / 2, knobR, paint)
 
-        paint.color = if (checked) onText else outline
+        paint.color = when {
+            checked && down -> Color.WHITE
+            checked -> onText
+            down -> onText
+            else -> outline
+        }
+        paint.style = android.graphics.Paint.Style.FILL
         paint.textSize = 11f * d
         paint.isFakeBoldText = true
         paint.textAlign = android.graphics.Paint.Align.CENTER
         val textX = if (checked) 18 * d else w - 18 * d
         val textY = h / 2 - (paint.ascent() + paint.descent()) / 2
         canvas.drawText(if (checked) "ON" else "OFF", textX, textY, paint)
+        canvas.restore()
     }
 }
 
