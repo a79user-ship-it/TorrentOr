@@ -389,6 +389,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Alternating background of the file rows (Torrent details > Files): two
+    // shades of the chosen theme colour, so they match every theme.
+    private fun fileRowStripeColor(even: Boolean): Int {
+        if (isDeepBlueTheme() || cardColor() == Color.parseColor("#42A5F5")) {
+            return Color.parseColor(if (even) "#143E80" else "#10326C")
+        }
+        val f = if (even) 0.71f else 0.63f
+        return androidx.core.graphics.ColorUtils.blendARGB(Color.BLACK, cardColor(), f)
+    }
+
     private fun pressedFillColor(): Int {
         return if (isDeepBlueTheme()) {
             Color.parseColor("#2E74D6")
@@ -3055,7 +3065,7 @@ class MainActivity : AppCompatActivity() {
         fun iconFor(item: LibraryScanner.Item): String = when {
             item.kind == "video" -> "stream"
             item.kind == "audio" -> "music"
-            item.ext == "apk" -> "download"
+            item.ext == "apk" -> "phone"
             else -> "files"
         }
 
@@ -3068,8 +3078,10 @@ class MainActivity : AppCompatActivity() {
                 cornerRadius = 8f * density
                 setStroke(stroke, Color.BLACK)
             }
+            // Strong press colour: bright sky blue fill with dark text, so the
+            // press is unmistakable on the Library buttons.
             val pressedLook = android.graphics.drawable.GradientDrawable().apply {
-                setColor(pressedFillColor())
+                setColor(Color.parseColor("#81C7FF"))
                 cornerRadius = 8f * density
                 setStroke(stroke, Color.BLACK)
             }
@@ -3077,7 +3089,16 @@ class MainActivity : AppCompatActivity() {
                 addState(intArrayOf(android.R.attr.state_pressed), pressedLook)
                 addState(intArrayOf(), normal)
             }
-            b.setTextColor(normalButtonTextColors())
+            val normalText = normalButtonTextColors()
+            b.setTextColor(
+                android.content.res.ColorStateList(
+                    arrayOf(
+                        intArrayOf(android.R.attr.state_pressed),
+                        intArrayOf()
+                    ),
+                    intArrayOf(Color.parseColor("#0B2557"), normalText.defaultColor)
+                )
+            )
         }
 
         fun subLine(item: LibraryScanner.Item): String {
@@ -3189,18 +3210,44 @@ class MainActivity : AppCompatActivity() {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = android.view.Gravity.CENTER_VERTICAL
                     setPadding(dp(10), dp(8), dp(10), dp(8))
-                    background = android.graphics.drawable.GradientDrawable().apply {
+                    // Strong colour change while the row is pressed or long-pressed.
+                    val rowNormal = android.graphics.drawable.GradientDrawable().apply {
                         setColor(cardColor())
                         setStroke(2, Color.BLACK)
                     }
+                    val rowPressed = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.parseColor("#3D8BEA"))
+                        setStroke(2, Color.BLACK)
+                    }
+                    background = android.graphics.drawable.StateListDrawable().apply {
+                        addState(intArrayOf(android.R.attr.state_pressed), rowPressed)
+                        addState(intArrayOf(), rowNormal)
+                    }
                 }
 
-                row.addView(ImageView(this@MainActivity).apply {
-                    setImageDrawable(
-                        TabIcons.inlineDrawable(TextView(this@MainActivity), iconFor(item), 30)
-                    )
-                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
-                })
+                if (item.ext == "apk") {
+                    // Same phone icon as the Files tab (the app's file-type emoji).
+                    row.addView(TextView(this@MainActivity).apply {
+                        text = fileTypeIcon(item.name)
+                        textSize = 32f
+                        textScaleX = 1.4f
+                        includeFontPadding = false
+                        gravity = android.view.Gravity.CENTER
+                        // Net width 36dp like the other icons (the extra width is
+                        // negative margin), so the phone is centred in the same
+                        // column and the file name lines up with the other rows.
+                        layoutParams = LinearLayout.LayoutParams(dp(52), dp(40)).apply {
+                            setMargins(-dp(8), 0, -dp(8), 0)
+                        }
+                    })
+                } else {
+                    row.addView(ImageView(this@MainActivity).apply {
+                        setImageDrawable(
+                            TabIcons.inlineDrawable(TextView(this@MainActivity), iconFor(item), 30)
+                        )
+                        layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                    })
+                }
 
                 val texts = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.VERTICAL
@@ -5495,10 +5542,6 @@ class MainActivity : AppCompatActivity() {
         fun makeRow(label: String, hint: String?, icon: String?, labelColor: Int, onClick: () -> Unit): TextView {
             return TextView(this).apply {
                 val sb = android.text.SpannableStringBuilder(label)
-                sb.setSpan(
-                    android.text.style.ForegroundColorSpan(labelColor),
-                    0, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                )
                 if (!hint.isNullOrBlank()) {
                     val start = sb.length + 1
                     sb.append("\n").append(hint)
@@ -5513,10 +5556,30 @@ class MainActivity : AppCompatActivity() {
                 }
                 text = sb
                 textSize = 16f
+                // Label colour: normal, and white while pressed.
+                setTextColor(
+                    android.content.res.ColorStateList(
+                        arrayOf(
+                            intArrayOf(android.R.attr.state_pressed),
+                            intArrayOf()
+                        ),
+                        intArrayOf(Color.WHITE, labelColor)
+                    )
+                )
                 gravity = android.view.Gravity.CENTER_VERTICAL
                 minHeight = dp(56)
                 setPadding(dp(18), dp(10), dp(18), dp(10))
-                background = withPressFeedback(null, 0f, true)
+                // Strong colour change while the row is pressed.
+                background = android.graphics.drawable.StateListDrawable().apply {
+                    addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        android.graphics.drawable.ColorDrawable(Color.parseColor("#3D8BEA"))
+                    )
+                    addState(
+                        intArrayOf(),
+                        android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+                    )
+                }
                 isClickable = true
                 if (icon != null) TabIcons.apply(this, icon, 26, 14, true)
                 setOnClickListener { onClick() }
@@ -12475,7 +12538,7 @@ class MainActivity : AppCompatActivity() {
             }
             filesPercentLabels[index] = percentLabel
             row.setBackgroundColor(
-                Color.parseColor(if (fileListLayout.childCount % 2 == 0) "#0E2238" else "#0A1726")
+                fileRowStripeColor(fileListLayout.childCount % 2 == 0)
             )
 
             val openButton = Button(this).apply {
