@@ -465,6 +465,12 @@ object WebUiServer {
                 method == "GET" && path == "/api/speed_history" ->
                     handleSpeedHistory(context, parseQueryParam(query, "period"), output)
 
+                method == "GET" && path == "/api/library" ->
+                    sendJson(output, buildLibraryJson(context))
+
+                method == "POST" && path == "/api/library_rename" ->
+                    handleLibraryRename(String(bodyBytes, StandardCharsets.UTF_8), output)
+
                 method == "POST" && path == "/api/torrent_file_rename" ->
                     handleFileRename(String(bodyBytes, StandardCharsets.UTF_8), output)
 
@@ -789,6 +795,19 @@ object WebUiServer {
                         sendJson(output, "{\"ok\":true}")
                     } else {
                         sendJson(output, "{\"ok\":false}")
+                    }
+                }
+
+                // Live numbers for the Streaming screen (buffering %, piece map,
+                // speed, peers). prepare=1 on the first call makes the file
+                // sequential and asks for its index at the end.
+                method == "GET" && path == "/api/stream_status" -> {
+                    val tIdx = parseQueryParam(query, "index")?.toIntOrNull()
+                    val fIdx = parseQueryParam(query, "file")?.toIntOrNull()
+                    if (tIdx == null || fIdx == null) {
+                        sendJson(output, "{\"ok\":false,\"error\":\"Bad request\"}")
+                    } else {
+                        sendJson(output, streamStatusJson(tIdx, fIdx, parseQueryParam(query, "prepare") == "1"))
                     }
                 }
 
@@ -3031,6 +3050,72 @@ object WebUiServer {
     }
 
     // Same checks as the app's own Rename file box.
+    // ---------------------------------------------------------- Library
+
+    private val libraryDurationRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    // Every finished file of every torrent (same scan as the app's Library
+    // screen). Durations come from the shared cache; any that are missing are
+    // read in the background, so a later refresh shows them.
+    private fun buildLibraryJson(context: Context): String {
+        val items = try { LibraryScanner.scan() } catch (_: Throwable) { emptyList() }
+        val sb = StringBuilder("[")
+        var firstItem = true
+        val missing = ArrayList<LibraryScanner.Item>()
+
+        for (item in items) {
+            val dur = if (item.kind != "other") LibraryScanner.cachedDurationMs(context, item) else 0L
+            if (item.kind != "other" && dur < 0L) missing.add(item)
+            if (!firstItem) sb.append(",")
+            firstItem = false
+            sb.append("{\"t\":").append(item.torrentIndex)
+            sb.append(",\"f\":").append(item.fileIndex)
+            sb.append(",\"name\":").append(jsonString(item.name))
+            sb.append(",\"size\":").append(item.size)
+            sb.append(",\"mod\":").append(item.modified)
+            sb.append(",\"kind\":").append(jsonString(item.kind))
+            sb.append(",\"ext\":").append(jsonString(item.ext))
+            sb.append(",\"type\":").append(jsonString(item.typeLabel))
+            sb.append(",\"dur\":").append(if (dur > 0L) dur else 0L)
+            sb.append("}")
+        }
+        sb.append("]")
+
+        if (missing.isNotEmpty() && libraryDurationRunning.compareAndSet(false, true)) {
+            Thread {
+                try {
+                    for (item in missing) {
+                        LibraryScanner.readDurationMs(context, item)
+                    }
+                } catch (_: Throwable) {
+                } finally {
+                    libraryDurationRunning.set(false)
+                }
+            }.apply { isDaemon = true }.start()
+        }
+
+        return sb.toString()
+    }
+
+    private fun handleLibraryRename(body: String, output: OutputStream) {
+        val torrentIndex = extractJsonStringField(body, "index")?.toIntOrNull()
+        val fileIndex = extractJsonStringField(body, "file")?.toIntOrNull()
+        val newName = extractJsonStringField(body, "name") ?: ""
+
+        if (torrentIndex == null || fileIndex == null) {
+            sendJson(output, "{\"ok\":false,\"error\":\"bad request\"}", status = "400 Bad Request")
+            return
+        }
+
+        val error = LibraryScanner.rename(torrentIndex, fileIndex, newName)
+
+        if (error == null) {
+            sendJson(output, "{\"ok\":true}")
+        } else {
+            sendJson(output, "{\"ok\":false,\"error\":" + jsonString(error) + "}")
+        }
+    }
+
     private fun handleFileRename(body: String, output: OutputStream) {
         val torrentIndex = extractJsonStringField(body, "index")?.toIntOrNull()
         val fileIndex = extractJsonStringField(body, "file")?.toIntOrNull()
@@ -3825,6 +3910,73 @@ object WebUiServer {
         sendJson(output, "{\"ok\":true}")
     }
 
+    // Same numbers as the app's Streaming screen. The head of the file that
+    // must be there before playback is 2% of it, between 6 and 24 MB.
+    private fun streamStatusJson(tIdx: Int, fIdx: Int, prepare: Boolean): String {
+        if (prepare) {
+            try {
+                TorrentNative.streamPrepare(tIdx, fIdx)
+            } catch (_: Throwable) {
+            }
+        }
+
+        val base = 6L * 1024 * 1024
+        var line = try {
+            TorrentNative.streamStatus(tIdx, fIdx, base)
+        } catch (_: Throwable) {
+            "ERR|native error"
+        }
+        var parts = line.split("|")
+
+        if (parts.getOrNull(0) == "OK") {
+            val size = parts.getOrNull(1)?.toLongOrNull() ?: 0L
+            val head = minOf(size, maxOf(base, minOf(24L * 1024 * 1024, size / 50)))
+            if (head != base) {
+                line = try {
+                    TorrentNative.streamStatus(tIdx, fIdx, head)
+                } catch (_: Throwable) {
+                    "ERR|native error"
+                }
+                parts = line.split("|")
+            }
+        }
+
+        if (parts.getOrNull(0) != "OK" || parts.size < 13) {
+            val why = (parts.getOrNull(1) ?: "Waiting").replace("\"", "'")
+            return "{\"ok\":false,\"error\":\"$why\"}"
+        }
+
+        val first = parts[2].toIntOrNull() ?: 0
+        val last = parts[3].toIntOrNull() ?: 0
+
+        var states = ""
+        try {
+            val raw = TorrentNative.getTorrentPieceStates(tIdx)
+            val nl = raw.indexOf('\n')
+            if (raw.startsWith("OK") && nl >= 0) {
+                val all = raw.substring(nl + 1).trim()
+                val from = first.coerceIn(0, all.length)
+                val to = (last + 1).coerceIn(from, all.length)
+                states = all.substring(from, to)
+            }
+        } catch (_: Throwable) {
+        }
+
+        val have = (parts[5].toIntOrNull() ?: 0) + (parts[7].toIntOrNull() ?: 0)
+        val total = (parts[6].toIntOrNull() ?: 0) + (parts[8].toIntOrNull() ?: 0)
+
+        return "{\"ok\":true,\"size\":" + parts[1] +
+                ",\"first\":" + first +
+                ",\"last\":" + last +
+                ",\"have\":" + have +
+                ",\"total\":" + total +
+                ",\"done\":" + parts[9] +
+                ",\"rate\":" + parts[10] +
+                ",\"peers\":" + (parts[11].toIntOrNull() ?: 0) +
+                ",\"status\":\"" + parts[12].replace("\"", "'") + "\"" +
+                ",\"states\":\"" + states.replace("\"", "").replace("\\", "") + "\"}"
+    }
+
     // Parses "index/fileIndex" (what's left of the URL after /stream/ or
     // /download/) and hands off to handleFileServe.
     private fun handleStreamOrDownload(
@@ -4404,6 +4556,9 @@ object WebUiServer {
     cursor: pointer;
     transition: background 0.15s, transform 0.1s, border-color 0.15s;
   }
+  #libraryPanel button { border: 2px solid #000; }
+  #libraryBtn .ico { width: 37px; height: 37px; }
+  label[data-icon] .ico { width: 20px; height: 20px; vertical-align: -5px; margin: 0 6px 0 8px; }
   button .ico { width: 16px; height: 16px; vertical-align: -3px; margin-right: 7px; flex-shrink: 0; }
   .rowIcon { display: inline-flex; }
   .rowIcon .ico { width: 18px; height: 18px; margin: 0; }
@@ -4412,6 +4567,10 @@ object WebUiServer {
   @media (hover: hover) { button:hover { background: var(--accent-soft-hover); } }
   button:active { transform: scale(0.97); }
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #streamInfoOverlay button:active, #streamInfoOverlay button.pressedNow {
+    background: #4FD1C5 !important; color: #0B1F33 !important; border-color: #FFFFFF !important;
+    box-shadow: 0 0 0 3px rgba(255, 255, 255, 0.6) !important; transform: scale(0.95);
+  }
   button.secondary {
     background: var(--accent-dim);
     color: var(--text);
@@ -4428,6 +4587,9 @@ object WebUiServer {
   #folderPickerOverlay input { color: #FFFFFF; font-weight: 700; }
   #folderPickerOverlay .meta { font-size: 14px; }
   #folderPickerOverlay button svg { vertical-align: -5px; flex-shrink: 0; }
+  /* The browser's own tap highlight (a blue box over what you press) is off
+     everywhere; the teal press tint below is the page's own feedback. */
+  html, body, * { -webkit-tap-highlight-color: transparent; }
   /* Pressed colour for every tappable thing: a teal tint laid over whatever
      the element's own colour is (works on black and dark buttons too), red
      tint for the red buttons, a softer tint on big cards. Set by the
@@ -4482,6 +4644,14 @@ object WebUiServer {
   .empty { color: var(--text-dim); padding: 32px 0; text-align: center; }
   .status { font-size: 12px; color: var(--text-dim); margin-top: 24px; text-align: center; }
   #uploadPanel { display: none; z-index: 40; }
+  /* File-selection panel: Select All / Select None stay at the top, the
+     options and buttons stay at the bottom, only the file list scrolls. */
+  #uploadPanel { overflow: hidden; }
+  #uploadLayout { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+  #uploadFileList { flex: 1 1 auto; min-height: 0; overflow-y: auto; margin: 8px 0; -webkit-overflow-scrolling: touch; }
+  #uploadBottom .actions { flex-direction: column; flex-wrap: nowrap; }
+  #uploadBottom .actions button { width: 100%; }
+  #uploadBottom { flex: 0 0 auto; max-height: 50vh; overflow-y: auto; border-top: 2px solid #1565C0; padding-top: 6px; }
   #uploadFileList label { display: block; font-size: 14px; padding: 4px 0; }
   pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13px; }
   ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -4638,21 +4808,25 @@ object WebUiServer {
   .siteIco svg { width: 70%; height: 70%; }
   .siteIco img { position: absolute; left: 0; top: 0; width: 100%; height: 100%; box-sizing: border-box; padding: 14%; object-fit: contain; background: #ECEFF4; border-radius: 22%; opacity: 0; }
   .siteIco img.ok { opacity: 1; }
-  .rssAutoRow { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 10px; font-size: 14px; cursor: pointer; }
+  .rssAutoRow { display: flex; align-items: center; justify-content: space-between; margin: 4px 0 10px; font-size: 14px; cursor: pointer; -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; user-select: none; -webkit-user-select: none; }
+  .rssAutoRow, .rssAutoRow * { -webkit-tap-highlight-color: transparent; outline: none; }
+  html, body, body * { -webkit-tap-highlight-color: transparent; }
+  #rssFeedList .rssCard, #rssFeedList .rssCard * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
   .swt { width: 64px; height: 34px; border-radius: 17px; box-sizing: border-box; background: #0F141C; border: 2px solid #8A93A6; position: relative; flex: none; transition: background 0.2s 0.7s, border-color 0.2s 0.7s, box-shadow 0.2s 0.7s; }
   .swt b { position: absolute; top: 0; bottom: 0; right: 9px; display: flex; align-items: center; font-size: 11px; font-weight: 600; color: #8A93A6; }
   .swt i { position: absolute; top: 3px; left: 3px; width: 24px; height: 24px; border-radius: 50%; background: #8A93A6; transition: left 0.15s, width 0.1s, height 0.1s, top 0.1s; }
+  .rssAutoRow.nodelay .swt { transition: background 0.15s, border-color 0.15s, box-shadow 0.15s; }
   .swt.on { background: #67C1B8; border-color: #D4F3EF; }
   .swt.on b { right: auto; left: 10px; color: #0F3B37; }
   .swt.on i { left: 33px; background: #FFFFFF; }
-  .rssAutoRow:active .swt, .rssAutoRow.hold .swt { transition: background 0.1s, border-color 0.1s, box-shadow 0.1s; border-width: 3px; border-color: #FFFFFF; background: #8D98B0; box-shadow: 0 0 0 3px rgba(255,255,255,0.45); }
+  .rssAutoRow:active .swt, .rssAutoRow.hold .swt { transition: background 0.1s, border-color 0.1s, box-shadow 0.1s; border-width: 4px; border-color: #FFFFFF; background: #DCE4F4; box-shadow: 0 0 0 4px rgba(255,255,255,0.85), 0 0 16px 8px rgba(255,255,255,0.55); }
   .rssAutoRow:active .swt b, .rssAutoRow.hold .swt b { color: #0F141C; }
   .rssAutoRow:active .swt i, .rssAutoRow.hold .swt i { background: #FFFFFF; }
-  .rssAutoRow:active .swt i, .rssAutoRow.hold .swt i { width: 26px; height: 26px; top: 1px; }
-  .rssAutoRow:active .swt.on, .rssAutoRow.hold .swt.on { background: #052421; }
+  .rssAutoRow:active .swt i, .rssAutoRow.hold .swt i { width: 24px; height: 24px; top: 1px; left: 3px; }
+  .rssAutoRow:active .swt.on, .rssAutoRow.hold .swt.on { background: #010A09; }
   .rssAutoRow:active .swt.on b, .rssAutoRow.hold .swt.on b { color: #FFFFFF; }
   .rssAutoRow:active .swt.on i, .rssAutoRow.hold .swt.on i { background: #FFFFFF; }
-  .rssAutoRow:active .swt.on i, .rssAutoRow.hold .swt.on i { left: 31px; }
+  .rssAutoRow:active .swt.on i, .rssAutoRow.hold .swt.on i { left: 29px; }
   .rssHead { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
   .rssHead .rssTxt { flex: 1; min-width: 0; }
   .rssHead .rssTxt .name { margin-bottom: 2px; }
@@ -4727,21 +4901,25 @@ object WebUiServer {
   </div>
 
   <div class="overlayPanel" id="uploadPanel">
+   <div id="uploadLayout">
     <div class="name" id="uploadPanelTitle">Select files</div>
     <div class="actions">
       <button class="secondary" onclick="setAllFileChecks(true)">Select All</button>
       <button class="secondary" onclick="setAllFileChecks(false)">Select None</button>
     </div>
     <div id="uploadFileList"></div>
-    <label style="display:block;margin:12px 0 4px 0;"><input type="checkbox" id="uploadSeqChk"> Sequential Download</label>
-    <label style="display:block;margin:4px 0;"><input type="checkbox" id="uploadFirstLastChk"> Download first and last pieces first</label>
-    <label style="display:block;margin:4px 0 4px 0;"><input type="checkbox" id="ignoreLowSpaceChk"> Ignore low storage space</label>
+    <div id="uploadBottom">
+    <label data-icon="sequential" style="display:block;margin:6px 0 4px 0;"><input type="checkbox" id="uploadSeqChk"> Sequential Download</label>
+    <label data-icon="flag" style="display:block;margin:4px 0;"><input type="checkbox" id="uploadFirstLastChk"> Download first and last pieces first</label>
+    <label data-icon="lowstorage" style="display:block;margin:4px 0 4px 0;"><input type="checkbox" id="ignoreLowSpaceChk"> Ignore low storage space</label>
     <div class="actions">
       <button onclick="submitUpload(true)">Download Selected</button>
       <button onclick="submitUpload(false)">Download All</button>
       <button class="secondary" id="uploadStreamBtn" onclick="submitUpload(true, true)">Stream</button>
       <button class="secondary" onclick="cancelUpload()">Cancel</button>
     </div>
+    </div>
+   </div>
   </div>
 
   <div class="row">
@@ -4762,6 +4940,7 @@ object WebUiServer {
     <button id="notificationsBtn" class="secondary">Notifications</button>
     <button id="backupBtn" class="secondary">Backup &amp; Restore</button>
     <button id="onlineSearchBtn" class="secondary">Online Search</button>
+    <button id="libraryBtn" class="secondary">Library</button>
     <button id="rssBtn" class="secondary">RSS Feeds</button>
     <button id="saveFolderBtn" class="secondary">Save Folder</button>
   </div>
@@ -4825,6 +5004,22 @@ object WebUiServer {
       <button id="rssAddFeedBtn" data-icon="addfeed">Add Feed</button>
     </div>
     <div id="rssFeedList"></div>
+  </div>
+
+  <!-- Library: every finished file of every torrent -->
+  <div class="overlayPanel" id="libraryPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name">Library</div>
+      <button class="secondary" onclick="closeLibrary()">Close</button>
+    </div>
+    <div class="actions" id="libraryTabs"></div>
+    <div class="actions" id="librarySorts"></div>
+    <div class="row" style="margin-top:8px;">
+      <input type="text" id="librarySearch" placeholder="Search the library" style="flex:1;min-width:0;" oninput="renderLibrary()">
+      <button class="secondary" data-icon="refresh" onclick="loadLibrary()">Refresh</button>
+    </div>
+    <div class="meta" id="libraryCount"></div>
+    <div id="libraryList"></div>
   </div>
 
   <!-- One feed in its own window (like the app's feed screen) -->
@@ -5087,7 +5282,7 @@ object WebUiServer {
   <div class="status" id="statusLine"><span class="metaSpin"></span>Loading...</div>
 
 <script>
-const ICONS = {"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"warning":[["M12 2.5L23 21H1z","#FFC107","#0B2557",1.2],["M12 9.5v6",null,"#3E2723",2.2],["M12 18.2h.01",null,"#3E2723",2.6]],"autoscroll":[["M12 4v14",null,"#66BB6A",3],["M6.5 12.5L12 18l5.5-5.5",null,"#66BB6A",3],["M5 21h14",null,"#B0BEC5",2.4]],"updatearrow":[["M12 2.5v11",null,"#4FD1C5",2.8],["M7 9l5 5 5-5",null,"#4FD1C5",2.8],["M5 20.2h14",null,"#ECEFF1",4],["M5 20.2h14",null,"#0A2558",2.4],["M5 20.2h8.6",null,"#4FD1C5",2.4]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"foldernew":[["M1.5 5.5a2 2 0 0 1 2-2h5l2 2.5h8.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFA726",null,0],["M1.5 9a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFCA28",null,0],["M12.2 16.6a5.6 5.6 0 1 0 11.2 0a5.6 5.6 0 1 0 -11.2 0z","#2F7FD6","#8EC1FF",1.2],["M17.8 13.7v5.8",null,"#FFFFFF",2.1],["M14.9 16.6h5.8",null,"#FFFFFF",2.1]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
+const ICONS = {"library":[["M2.91 1.391h7.272a0.909 0.909 0 0 1 0.909 0.909v5.454a0.909 0.909 0 0 1 -0.909 0.909h-7.272a0.909 0.909 0 0 1 -0.909 -0.909v-5.454a0.909 0.909 0 0 1 0.909 -0.909z","#26C6DA",null,0],["M3.819 2.3h5.454v5.454h-5.454z","#E0F7FA",null,0],["M2.546 2.027h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 2.027h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 3.663h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 3.663h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 5.3h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 5.3h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 6.936h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 6.936h0.727v0.727h-0.727z","#E0F7FA",null,0],["M5.864 3.482v3.091l2.5 -1.545z","#26C6DA",null,0],["M16.09 7.754V1.845l4.545 -0.909v5.909",null,"#AB47BC",1.091],["M13.591 7.754a1.273 1.273 0 1 0 2.545 0a1.273 1.273 0 1 0 -2.545 0z","#AB47BC",null,0],["M18.136 6.845a1.273 1.273 0 1 0 2.545 0a1.273 1.273 0 1 0 -2.545 0z","#AB47BC",null,0],["M7.5 21.134V12.1A0.7 0.7 0 0 1 8.2 11.4H9.4A0.7 0.7 0 0 1 10.1 12.1V21.134z","#EF5350",null,0],["M10.7 21.134V10.799999999999999A0.7 0.7 0 0 1 11.399999999999999 10.1H12.6A0.7 0.7 0 0 1 13.299999999999999 10.799999999999999V21.134z","#42A5F5",null,0],["M13.9 21.134V12.1A0.7 0.7 0 0 1 14.6 11.4H15.8A0.7 0.7 0 0 1 16.5 12.1V21.134z","#66BB6A",null,0],["M8.0 14.2h1.6",null,"#FFFFFF",0.789],["M11.2 12.9h1.6",null,"#FFFFFF",0.789],["M14.4 14.2h1.6",null,"#FFFFFF",0.789],["M4.764 21.98h14.473",null,"#FFCA28",1.127]],"books":[["M2 2h8a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-8a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1z","#26C6DA",null,0],["M3 3h6v6H3z","#E0F7FA",null,0],["M1.6 2.7h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 2.7h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 4.5h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 4.5h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 6.3h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 6.3h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 8.1h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 8.1h0.8v0.8h-0.8z","#E0F7FA",null,0],["M5.25 4.3v3.4l2.75-1.7z","#26C6DA",null,0],["M16.5 9V2.5l5-1V8",null,"#AB47BC",1.2],["M13.75 9a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z","#AB47BC",null,0],["M18.75 8a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z","#AB47BC",null,0],["M7.75 16.25a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#EF5350",null,0],["M11 15a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#42A5F5",null,0],["M14.25 16.75a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#66BB6A",null,0],["M8.5 16.75h1.6",null,"#FFFFFF",0.7],["M11.65 15.5h1.6",null,"#FFFFFF",0.7],["M14.9 17.25h1.6",null,"#FFFFFF",0.7],["M7 22.75h10",null,"#FFCA28",1]],"music":[["M9 18V5l10-2v13",null,"#AB47BC",2.4],["M3.5 18a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0z","#AB47BC",null,0],["M13.5 16a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0z","#AB47BC",null,0]],"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"warning":[["M12 2.5L23 21H1z","#FFC107","#0B2557",1.2],["M12 9.5v6",null,"#3E2723",2.2],["M12 18.2h.01",null,"#3E2723",2.6]],"autoscroll":[["M12 4v14",null,"#66BB6A",3],["M6.5 12.5L12 18l5.5-5.5",null,"#66BB6A",3],["M5 21h14",null,"#B0BEC5",2.4]],"updatearrow":[["M12 2.5v11",null,"#4FD1C5",2.8],["M7 9l5 5 5-5",null,"#4FD1C5",2.8],["M5 20.2h14",null,"#ECEFF1",4],["M5 20.2h14",null,"#0A2558",2.4],["M5 20.2h8.6",null,"#4FD1C5",2.4]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"foldernew":[["M1.5 5.5a2 2 0 0 1 2-2h5l2 2.5h8.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFA726",null,0],["M1.5 9a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFCA28",null,0],["M12.2 16.6a5.6 5.6 0 1 0 11.2 0a5.6 5.6 0 1 0 -11.2 0z","#2F7FD6","#8EC1FF",1.2],["M17.8 13.7v5.8",null,"#FFFFFF",2.1],["M14.9 16.6h5.8",null,"#FFFFFF",2.1]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
 const SAVEFOLDER_IMG = 'data:image/png;base64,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';
 function pictureIcon(src) {
   return '<img class="ico" src="' + src + '" alt="" style="width:22px;height:22px;vertical-align:-6px;">';
@@ -5116,6 +5311,7 @@ function setBtnLabel(btn, iconName, label) {
     notificationsBtn: ['comment', 'Notifications'],
     backupBtn: ['save', 'Backup & Restore'],
     onlineSearchBtn: ['search', 'Online Search'],
+    libraryBtn: ['library', 'Library'],
     rssBtn: ['rss', 'RSS Feeds'],
     saveFolderBtn: ['folder', 'Save Folder'],
     uploadBtn: ['addfile', 'Upload .torrent']
@@ -5123,6 +5319,10 @@ function setBtnLabel(btn, iconName, label) {
   const filterIcons = { All: 'list', Downloading: 'download', Seeding: 'upload', Paused: 'pause', Stalled: 'stalled', Completed: 'check' };
   document.querySelectorAll('[data-filter]').forEach(function(btn) {
     setBtnLabel(btn, filterIcons[btn.dataset.filter] || 'list', btn.textContent);
+  });
+  document.querySelectorAll('label[data-icon]').forEach(function(lb) {
+    const inp = lb.querySelector('input');
+    if (inp) inp.insertAdjacentHTML('afterend', iconSvg(lb.dataset.icon));
   });
   document.querySelectorAll('button[data-icon]').forEach(function(btn) {
     setBtnLabel(btn, btn.dataset.icon, btn.textContent);
@@ -6538,6 +6738,7 @@ function closeAllFeaturePanels() {
   closeBackup();
   closeSaveFolder();
   closeRss();
+  closeLibrary();
 
   // Also close the torrent Files/details overlay, same reason - it is
   // itself a full-screen overlay (see .overlayPanel) that would
@@ -7876,6 +8077,227 @@ const RSS_INTERVAL_LABELS = {
   }).join('');
 })();
 
+// ------------------------------------------------------------ Library
+let libraryOpen = false;
+let libraryItems = [];
+let libraryTab = 'all';
+let librarySort = 'date';
+let libraryDesc = true;
+
+function openLibrary() {
+  closeAllFeaturePanels();
+  libraryOpen = true;
+  document.getElementById('libraryPanel').style.display = 'block';
+  renderLibraryChips();
+  loadLibrary();
+}
+
+function closeLibrary() {
+  libraryOpen = false;
+  const p = document.getElementById('libraryPanel');
+  if (p) p.style.display = 'none';
+}
+
+function loadLibrary() {
+  document.getElementById('libraryCount').textContent = 'Looking for finished files...';
+  fetch('/api/library')
+    .then(function(r) { return r.json(); })
+    .then(function(list) { libraryItems = list; renderLibrary(); })
+    .catch(function() {
+      document.getElementById('libraryCount').textContent = 'Could not load the library';
+    });
+}
+
+function renderLibraryChips() {
+  const tabs = [['all', 'All'], ['video', 'Video'], ['audio', 'Audio'], ['other', 'Other']];
+  const sorts = [['date', 'Date'], ['name', 'Name'], ['size', 'Size'], ['type', 'Type'], ['duration', 'Duration']];
+  let t = '';
+  for (let i = 0; i < tabs.length; i++) {
+    const on = libraryTab === tabs[i][0];
+    t += '<button class="' + (on ? '' : 'secondary') + '" onclick="setLibraryTab(\'' + tabs[i][0] + '\')">' +
+      (on ? '[' + tabs[i][1] + ']' : tabs[i][1]) + '</button>';
+  }
+  document.getElementById('libraryTabs').innerHTML = t;
+  let s = '';
+  for (let i = 0; i < sorts.length; i++) {
+    const on = librarySort === sorts[i][0];
+    s += '<button class="' + (on ? '' : 'secondary') + '" onclick="setLibrarySort(\'' + sorts[i][0] + '\')">' +
+      sorts[i][1] + (on ? (libraryDesc ? ' ▼' : ' ▲') : '') + '</button>';
+  }
+  document.getElementById('librarySorts').innerHTML = s;
+}
+
+function setLibraryTab(k) {
+  libraryTab = k;
+  renderLibraryChips();
+  renderLibrary();
+}
+
+function setLibrarySort(k) {
+  if (librarySort === k) {
+    libraryDesc = !libraryDesc;
+  } else {
+    librarySort = k;
+    libraryDesc = (k === 'date' || k === 'size' || k === 'duration');
+  }
+  renderLibraryChips();
+  renderLibrary();
+}
+
+function libraryDuration(ms) {
+  if (!ms || ms <= 0) return '';
+  const total = Math.floor(ms / 1000);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const two = function(n) { return (n < 10 ? '0' : '') + n; };
+  return h > 0 ? h + ':' + two(m) + ':' + two(s) : m + ':' + two(s);
+}
+
+function libraryDate(ms) {
+  const d = new Date(ms);
+  const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getMonth()];
+  return (d.getDate() < 10 ? '0' : '') + d.getDate() + '-' + mon + '-' + d.getFullYear();
+}
+
+function libraryIcon(it) {
+  if (it.kind === 'video') return 'stream';
+  if (it.kind === 'audio') return 'music';
+  if (it.ext === 'apk') return 'download';
+  return 'files';
+}
+
+function libraryActionLabel(it) {
+  if (it.kind !== 'other') return 'Play';
+  if (it.ext === 'apk') return 'Install';
+  return 'Open';
+}
+
+function libraryVisible() {
+  const q = String((document.getElementById('librarySearch') || {}).value || '').trim().toLowerCase();
+  let list = libraryItems.filter(function(it) {
+    if (libraryTab !== 'all' && it.kind !== libraryTab) return false;
+    if (q && it.name.toLowerCase().indexOf(q) < 0) return false;
+    return true;
+  });
+  list.sort(function(a, b) {
+    let r = 0;
+    if (librarySort === 'name') r = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    else if (librarySort === 'size') r = a.size - b.size;
+    else if (librarySort === 'type') r = a.type.localeCompare(b.type) || a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    else if (librarySort === 'duration') r = a.dur - b.dur;
+    else r = a.mod - b.mod;
+    return libraryDesc ? -r : r;
+  });
+  return list;
+}
+
+function renderLibrary() {
+  const list = libraryVisible();
+  window.__libraryShown = list;
+  document.getElementById('libraryCount').textContent = 'Count: ' + list.length;
+  let html = '';
+  for (let i = 0; i < list.length; i++) {
+    const it = list[i];
+    const sub = [libraryDate(it.mod), formatSize(it.size)];
+    if (it.kind !== 'other') {
+      const d = libraryDuration(it.dur);
+      if (d) sub.push(d);
+    } else {
+      sub.push(it.type);
+    }
+    html += '<div class="card" style="display:flex;align-items:center;gap:10px;margin-bottom:8px;">' +
+      '<div style="flex:0 0 auto;">' + iconSvg(libraryIcon(it)).replace('class="ico"', 'class="ico" style="width:30px;height:30px;margin:0;"') + '</div>' +
+      '<div style="flex:1;min-width:0;"><div class="name" style="word-break:break-word;">' + escapeHtml(it.name) + '</div>' +
+      '<div class="meta">' + escapeHtml(sub.join(' · ')) + '</div></div>' +
+      '<div style="flex:0 0 auto;display:flex;flex-direction:column;gap:6px;">' +
+      '<button onclick="libraryOpenItem(' + i + ')">' + libraryActionLabel(it) + '</button>' +
+      '<button class="secondary" onclick="libraryMenu(' + i + ')">More</button></div></div>';
+  }
+  document.getElementById('libraryList').innerHTML = html;
+}
+
+function libraryEnc(it) {
+  return encodeURIComponent(it.name).replace(/'/g, '%27');
+}
+
+function libraryOpenItem(i) {
+  const it = (window.__libraryShown || [])[i];
+  if (!it) return;
+  const base = it.t + '/' + it.f + '/' + libraryEnc(it);
+  const textExt = ['nfo', 'txt', 'log', 'md', 'diz'];
+  let url;
+  if (it.kind !== 'other') url = '/stream/' + base;
+  else if (textExt.indexOf(it.ext) >= 0) url = '/stream/' + base + '.astext';
+  else url = '/download/' + base;
+  window.open(url, '_blank');
+}
+
+function libraryMenu(i) {
+  const it = (window.__libraryShown || [])[i];
+  if (!it) return;
+  const choices = [
+    { label: 'Open', hint: 'Opens it in the browser', icon: 'files' },
+    { label: 'Download', hint: 'Saves a copy to this device', icon: 'download' },
+    { label: 'Share', hint: 'Sends a link to another app', icon: 'share' },
+    { label: 'Rename', hint: 'Changes the file name', icon: 'edit' },
+    { label: 'Delete', hint: 'Removes the file from the phone', icon: 'trashred' }
+  ];
+  webChoice('File', it.name, choices, function(which) {
+    if (which === 0) {
+      libraryOpenItem(i);
+    } else if (which === 1) {
+      window.open('/download/' + it.t + '/' + it.f + '/' + libraryEnc(it), '_blank');
+    } else if (which === 2) {
+      const absolute = location.origin + '/download/' + it.t + '/' + it.f + '/' + libraryEnc(it);
+      if (navigator.share) {
+        navigator.share({ title: it.name, url: absolute }).catch(function() {});
+      } else {
+        webBox('Share', false, '', 'Copy this link and send it from any app.', 'Close', function() { return true; });
+        const inp = document.querySelector('#webBoxOverlay input');
+        if (inp) { inp.value = absolute; inp.select(); }
+      }
+    } else if (which === 3) {
+      webBox('Rename file', false, 'File name', '', 'Rename', async function(value) {
+        const name = String(value || '').trim();
+        if (!name) return 'Name cannot be empty';
+        const res = await api('/api/library_rename', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: String(it.t), file: String(it.f), name: name })
+        });
+        const data = await res.json();
+        if (!data.ok) return data.error || 'Could not rename file';
+        setTimeout(loadLibrary, 900);
+        return true;
+      });
+      const inp = document.querySelector('#webBoxOverlay input');
+      if (inp) {
+        inp.value = it.name;
+        inp.focus();
+        const dot = it.name.lastIndexOf('.');
+        try { inp.setSelectionRange(0, dot > 0 ? dot : it.name.length); } catch (e) {}
+      }
+    } else if (which === 4) {
+      webBox('Delete file?', null, '', it.name, 'Delete', async function() {
+        const res = await api('/api/torrent_file_delete', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: String(it.t), file: String(it.f) })
+        });
+        const data = await res.json();
+        if (!data.ok) return data.error || 'Could not delete file';
+        loadLibrary();
+        return true;
+      });
+    }
+  });
+}
+
+document.getElementById('libraryBtn').addEventListener('click', function() {
+  if (libraryOpen) closeLibrary(); else openLibrary();
+});
+
 document.getElementById('rssBtn').addEventListener('click', function() {
   if (rssOpen) closeRss(); else openRss();
 });
@@ -8030,13 +8452,16 @@ function renderRssFeeds() {
     const auto = e.target.closest ? e.target.closest('.rssAutoRow') : null;
     if (auto) {
       // The pressed look stays on the switch while the confirm box is open.
+      auto.classList.remove('nodelay');
       auto.classList.add('hold');
       const holdTimer = setInterval(function() {
         if (!document.getElementById('webBoxOverlay')) {
           clearInterval(holdTimer);
+          // Back to normal right away (no fade delay) once the box is closed.
+          auto.classList.add('nodelay');
           auto.classList.remove('hold');
         }
-      }, 150);
+      }, 50);
       rssCardAuto(Number(auto.getAttribute('data-rss-auto')));
       return;
     }
@@ -8727,8 +9152,10 @@ async function submitUpload(selectedOnly, streamAfter) {
   if (window.__freeBytes && (window.__freeBytes - needed) < (window.__thresholdBytes || 0) &&
       !(ignoreBox && ignoreBox.checked)) {
     const ok = confirm('Low Disk Space\n\nOnly ' + (window.__freeText || 'a little') +
-      ' free on this device. This download needs ' + formatSize(needed) +
-      ' and may fail if space runs out. Continue anyway?');
+      ' free on this device. ' +
+      (streamAfter ? 'The files you selected need ' : 'This download needs ') + formatSize(needed) +
+      (streamAfter ? '. Streaming downloads all of them, so it may fail if space runs out. Stream anyway?'
+                   : ' and may fail if space runs out. Continue anyway?'));
     if (!ok) return;
   }
 
@@ -10397,7 +10824,11 @@ function renderFileRow(torrentIndex, f) {
 
   let actionBtn = '';
   if (kind === 'video' || kind === 'audio') {
-    actionBtn = '<button onclick="playMedia(\'' + rowId + '\', \'' + streamUrl + '\', \'' + kind + '\')">' + ((Number(f.percent) || 0) < 100 ? 'Stream' : 'Play') + '</button>';
+    if ((Number(f.percent) || 0) < 100) {
+      actionBtn = '<button onclick="streamTorrent(' + torrentIndex + ', ' + f.index + ')">Stream</button>';
+    } else {
+      actionBtn = '<button onclick="playMedia(\'' + rowId + '\', \'' + streamUrl + '\', \'' + kind + '\')">Play</button>';
+    }
   } else if (kind === 'text') {
     actionBtn = '<button onclick="viewText(\'' + rowId + '\', \'' + streamUrl + '\')">View</button>';
   } else if (kind === 'image') {
@@ -10543,6 +10974,159 @@ function askStreamAnyway(status, box, message, onConfirm) {
   });
 }
 
+// Streaming screen (same idea as the app): a ring that fills while the start
+// of the file arrives, a piece map (green = downloaded, yellow = downloading
+// now, grey = missing) and live numbers. The player starts by itself when the
+// start is buffered, or earlier with Play now, and the numbers stay visible.
+function closeStreamScreen() {
+  const old = document.getElementById('streamInfoOverlay');
+  if (old) old.remove();
+}
+
+function streamSpeedText(bps) {
+  const n = Number(bps) || 0;
+  return n >= 1048576 ? (n / 1048576).toFixed(1) + ' MB/s' : (n / 1024).toFixed(1) + ' KB/s';
+}
+
+function drawStreamMap(canvas, states) {
+  const w = canvas.clientWidth || 300;
+  const h = canvas.clientHeight || 26;
+  if (canvas.width !== w) canvas.width = w;
+  if (canvas.height !== h) canvas.height = h;
+  const g = canvas.getContext('2d');
+  g.fillStyle = '#C9CCD1';
+  g.fillRect(0, 0, w, h);
+  const n = states.length;
+  if (!n) return;
+  for (let x = 0; x < w; x++) {
+    const from = Math.floor(x * n / w);
+    let to = Math.floor((x + 1) * n / w);
+    if (to <= from) to = from + 1;
+    if (to > n) to = n;
+    let have = 0;
+    let dl = 0;
+    for (let i = from; i < to; i++) {
+      const c = states.charAt(i);
+      if (c === '2') have++;
+      else if (c === '1') dl++;
+    }
+    if (dl > 0) {
+      g.fillStyle = '#FFEB3B';
+    } else if (have > 0) {
+      g.fillStyle = 'rgba(46,158,46,' + Math.max(0.35, have / (to - from)).toFixed(2) + ')';
+    } else {
+      continue;
+    }
+    g.fillRect(x, 0, 1, h);
+  }
+}
+
+function openStreamScreen(index, fileIndex, baseName, url, kind) {
+  closeStreamScreen();
+  const word = kind === 'video' ? 'video' : 'audio';
+  const ov = document.createElement('div');
+  ov.id = 'streamInfoOverlay';
+  ov.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;z-index:9000;background:#0F141C;color:#fff;overflow:auto;padding:18px 16px 16px;box-sizing:border-box;';
+  ov.innerHTML =
+    '<div style="max-width:520px;margin:0 auto;">' +
+      '<div style="font-size:24px;font-weight:600;">Streaming</div>' +
+      '<div style="font-size:13px;color:#B7C9EE;word-break:break-all;margin:4px 0 12px;">' + escapeHtml(baseName) + '</div>' +
+      '<div id="siPlayer" style="display:flex;flex-direction:column;align-items:center;">' +
+        '<svg width="130" height="130" viewBox="0 0 120 120">' +
+          '<circle cx="60" cy="60" r="48" fill="none" stroke="#1D2633" stroke-width="10"></circle>' +
+          '<circle id="siArc" cx="60" cy="60" r="48" fill="none" stroke="#4FD1C5" stroke-width="10" stroke-dasharray="0 302" transform="rotate(-90 60 60)"></circle>' +
+          '<text id="siPct" x="60" y="68" text-anchor="middle" font-size="24" font-weight="700" fill="#FFFFFF">0%</text>' +
+        '</svg>' +
+      '</div>' +
+      '<div id="siLabel" style="text-align:center;font-size:16px;margin-top:8px;">Buffering the start of the ' + word + '</div>' +
+      '<div id="siSub" style="text-align:center;font-size:12px;color:#B7C9EE;margin-bottom:16px;">It starts by itself when it is ready</div>' +
+      '<div style="display:flex;justify-content:space-between;font-size:14px;"><span id="siProg">Download progress: 0%</span><span id="siSpeed"></span></div>' +
+      '<canvas id="siMap" style="width:100%;height:26px;display:block;margin-top:6px;background:#C9CCD1;"></canvas>' +
+      '<div style="font-size:11px;color:#B7C9EE;margin:4px 0 12px;">' +
+        '<span style="color:#2E9E2E;">&#9632;</span> downloaded &nbsp; ' +
+        '<span style="color:#FFEB3B;">&#9632;</span> downloading now &nbsp; ' +
+        '<span style="color:#C9CCD1;">&#9632;</span> missing</div>' +
+      '<div id="siDone" style="font-size:14px;margin:2px 0;">Completed: -</div>' +
+      '<div id="siPeers" style="font-size:14px;margin:2px 0;">Active peers: -</div>' +
+      '<div id="siPieces" style="font-size:14px;margin:2px 0;">Pieces: -</div>' +
+      '<div id="siStatus" style="font-size:14px;margin:2px 0 16px;">Status: Starting</div>' +
+      '<div style="display:flex;justify-content:flex-end;gap:10px;">' +
+        '<button class="secondary" id="siClose">Close</button>' +
+        '<button id="siPlay">Play now</button>' +
+      '</div>' +
+    '</div>';
+  document.body.appendChild(ov);
+
+  let launched = false;
+
+  function launch() {
+    if (launched) return;
+    launched = true;
+    const slot = document.getElementById('siPlayer');
+    const label = document.getElementById('siLabel');
+    const sub = document.getElementById('siSub');
+    if (!slot) return;
+    slot.innerHTML = '<' + (kind === 'video' ? 'video' : 'audio') + ' id="streamEl" controls autoplay playsinline style="width:100%;max-height:300px;background:#000;" src="' + url + '"></' + (kind === 'video' ? 'video' : 'audio') + '>';
+    label.textContent = 'Starting playback...';
+    sub.textContent = 'The numbers below keep updating while you watch';
+    const play = document.getElementById('siPlay');
+    if (play) play.style.display = 'none';
+    const el = document.getElementById('streamEl');
+    el.addEventListener('waiting', function() { label.textContent = 'Buffering...'; });
+    el.addEventListener('stalled', function() { label.textContent = 'Waiting for more data from peers...'; });
+    el.addEventListener('playing', function() { label.textContent = 'Playing'; });
+    el.addEventListener('error', function() {
+      label.textContent = 'This browser cannot play this file (MKV and some codecs are not supported). Use the Stream button in the app instead.';
+    });
+  }
+
+  // A short pause so the pressed look is seen before the action runs.
+  // The file-selection screen of a newly added torrent must not be hidden
+  // behind this screen: keep it out of the way while that panel is open.
+  const hideWatch = setInterval(function() {
+    const me = document.getElementById('streamInfoOverlay');
+    if (!me) { clearInterval(hideWatch); return; }
+    const up = document.getElementById('uploadPanel');
+    const open = up && window.getComputedStyle(up).display !== 'none';
+    me.style.display = open ? 'none' : 'block';
+  }, 250);
+
+  document.getElementById('siClose').addEventListener('click', function() { setTimeout(closeStreamScreen, 180); });
+  document.getElementById('siPlay').addEventListener('click', function() { setTimeout(launch, 180); });
+
+  async function loop(first) {
+    if (!document.getElementById('streamInfoOverlay')) return;
+    try {
+      const res = await api('/api/stream_status?index=' + index + '&file=' + fileIndex + (first ? '&prepare=1' : ''));
+      const d = await res.json();
+      if (!document.getElementById('streamInfoOverlay')) return;
+      if (d.ok) {
+        const pct = d.total > 0 ? Math.min(100, Math.floor(d.have * 100 / d.total)) : 0;
+        const arc = document.getElementById('siArc');
+        const pctEl = document.getElementById('siPct');
+        if (arc) arc.setAttribute('stroke-dasharray', (302 * pct / 100).toFixed(1) + ' 302');
+        if (pctEl) pctEl.textContent = pct + '%';
+        const label = document.getElementById('siLabel');
+        if (label && !launched) label.textContent = 'Buffering the start of the ' + word + ' (' + pct + '%)';
+        const filePct = d.size > 0 ? Math.min(100, Math.floor(d.done * 100 / d.size)) : 0;
+        document.getElementById('siProg').textContent = 'Download progress: ' + filePct + '%';
+        document.getElementById('siSpeed').textContent = streamSpeedText(d.rate);
+        document.getElementById('siDone').textContent = 'Completed: ' + formatSize(d.done) + ' / ' + formatSize(d.size);
+        document.getElementById('siPeers').textContent = 'Active peers: ' + d.peers;
+        document.getElementById('siPieces').textContent = 'Pieces: ' + d.first + '...' + d.last + '.';
+        document.getElementById('siStatus').textContent = 'Status: ' + d.status;
+        drawStreamMap(document.getElementById('siMap'), d.states || '');
+        if (!launched && d.total > 0 && d.have >= d.total) launch();
+      } else {
+        const st = document.getElementById('siStatus');
+        if (st) st.textContent = 'Status: ' + (d.error || 'Waiting');
+      }
+    } catch (e) {}
+    setTimeout(function() { loop(false); }, 1000);
+  }
+  loop(true);
+}
+
 async function streamTorrent(index, preFile) {
   closeStreamPanel();
   const panel = document.createElement('div');
@@ -10587,17 +11171,8 @@ async function streamTorrent(index, preFile) {
       const url = '/stream/' + index + '/' + best.f.index + '/' + encodeURIComponent(baseName).replace(/'/g, '%27');
 
       const begin = function() {
-        const tag = best.kind === 'video' ? 'video' : 'audio';
-        box.innerHTML = '<' + tag + ' id="streamEl" controls autoplay style="width:100%;max-height:300px;" src="' + url + '"></' + tag + '>';
-        setBusyText(status, 'Buffering ' + baseName + ' - the first pieces are loading...', true);
-
-        const el = document.getElementById('streamEl');
-        el.addEventListener('waiting', function() { setBusyText(status, 'Buffering...', true); });
-        el.addEventListener('stalled', function() { setBusyText(status, 'Waiting for more data from peers...', true); });
-        el.addEventListener('playing', function() { status.textContent = 'Playing ' + baseName; });
-        el.addEventListener('error', function() {
-          status.textContent = 'This browser cannot play this file (MKV and some codecs are not supported). Use the Stream button in the app instead.';
-        });
+        closeStreamPanel();
+        openStreamScreen(index, best.f.index, baseName, url, best.kind);
       };
 
       if (chkData.ok) {
@@ -10618,9 +11193,9 @@ async function streamTorrent(index, preFile) {
       if (preset) { await playFile(preset); return; }
     }
 
-    if (videos.length > 0 && audios.length > 0) {
-      // Both kinds in this torrent: let the user choose what to play.
-      status.textContent = 'This torrent has video and audio. Choose what to stream:';
+    if (videos.length + audios.length > 1) {
+      // More than one playable file (several episodes, or video plus audio): let the user choose.
+      status.textContent = 'This torrent has several files. Choose what to stream:';
       box.innerHTML = '';
       const list = document.createElement('div');
       list.style.cssText = 'max-height:220px;overflow:auto;margin:8px 0;';
@@ -10892,6 +11467,9 @@ document.addEventListener('visibilitychange', function() { if (document.hidden) 
   function pressable(t) {
     var el = (t && t.nodeType === 1) ? t : (t ? t.parentElement : null);
     var n = 0;
+    // Anything inside the Auto-download row (the switch and its knob) has its
+    // own press look, so no teal tint there.
+    if (el && el.closest && el.closest('.rssAutoRow')) return null;
     while (el && el !== document.body && el !== document.documentElement && n < 8) {
       var hit = el.matches(SEL);
       if (!hit) {

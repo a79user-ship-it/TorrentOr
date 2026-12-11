@@ -148,6 +148,9 @@ object TorrentNative {
     external fun removeAllTorrents(deleteFiles: Boolean)
 
     external fun getTorrentFilesByIndex(index: Int): String
+    // Library: renames one file through the engine (newPath is relative to the
+    // save folder). Returns false when the torrent or file is not available.
+    external fun renameTorrentFile(index: Int, fileIndex: Int, newPath: String): Boolean
     // The absolute folder this torrent's files are (or will be) saved
     // into right now - read straight from the live libtorrent handle
     // (handle.status().save_path), so it's always accurate even after a
@@ -253,6 +256,11 @@ object TorrentNative {
     external fun setSequentialDownload(hash: String, enabled: Boolean): Boolean
     external fun streamPrepare(index: Int, fileIndex: Int): String
     external fun streamWait(index: Int, fileIndex: Int, offset: Long, length: Long, timeoutMs: Int): Boolean
+
+    // Live numbers for the Streaming screen (read only). "OK|fileSize|firstPiece|
+    // lastPiece|pieceLength|headHave|headTotal|tailHave|tailTotal|fileDone|
+    // downRate|peers|status" or "ERR|reason".
+    external fun streamStatus(index: Int, fileIndex: Int, headBytes: Long): String
     external fun getSequentialDownload(hash: String): Boolean
     external fun setTorrentDhtDisabled(hash: String, disabled: Boolean): Boolean
     external fun getTorrentDhtDisabled(hash: String): Boolean

@@ -132,7 +132,8 @@ object StreamSupport {
         fileIndex: Int,
         rangeHeader: String?,
         output: OutputStream,
-        asText: Boolean = false
+        asText: Boolean = false,
+        headOnly: Boolean = false
     ) {
         val info = resolveFile(torrentIndex, fileIndex)
         if (info == null) {
@@ -186,7 +187,7 @@ object StreamSupport {
         output.write(header.toString().toByteArray(StandardCharsets.UTF_8))
         output.flush()
 
-        if (length <= 0) return
+        if (length <= 0 || headOnly) return
 
         var pos = start
         var remaining = length
@@ -222,6 +223,170 @@ object StreamSupport {
             // Player closed the connection (seek/stop) - normal.
         } finally {
             try { raf?.close() } catch (_: Exception) {}
+        }
+    }
+}
+
+
+// The Library: every finished file of every torrent, found the same way for
+// the app screen and the Web UI. Only files that are 100% downloaded and
+// really exist on the phone are listed.
+object LibraryScanner {
+
+    class Item(
+        val torrentIndex: Int,
+        val fileIndex: Int,
+        val relPath: String,
+        val file: File,
+        val size: Long,
+        val modified: Long
+    ) {
+        val name: String = file.name
+        val ext: String = file.extension.lowercase()
+        val kind: String = LibraryScanner.kindOf(ext)
+        val typeLabel: String = LibraryScanner.typeLabelOf(ext)
+    }
+
+    private val VIDEO = setOf("mp4", "mkv", "avi", "mov", "webm", "m4v", "wmv", "flv", "ts", "mpg", "mpeg", "3gp")
+    private val AUDIO = setOf("mp3", "m4a", "flac", "wav", "ogg", "oga", "aac", "opus", "wma")
+
+    fun kindOf(ext: String): String = when {
+        ext in VIDEO -> "video"
+        ext in AUDIO -> "audio"
+        else -> "other"
+    }
+
+    fun typeLabelOf(ext: String): String = when (ext) {
+        in VIDEO -> "Video"
+        in AUDIO -> "Audio"
+        "apk", "xapk", "apks" -> "App"
+        "nfo", "txt", "log", "md", "diz" -> "Text"
+        "zip", "rar", "7z", "tar", "gz", "bz2", "xz" -> "Archive"
+        "jpg", "jpeg", "png", "gif", "webp", "bmp" -> "Image"
+        "srt", "ass", "ssa", "sub", "vtt" -> "Subtitle"
+        "pdf", "epub", "doc", "docx", "xls", "xlsx", "ppt", "pptx" -> "Document"
+        "iso", "img" -> "Disc image"
+        "exe", "msi", "dmg" -> "Program"
+        "" -> "File"
+        else -> ext.uppercase()
+    }
+
+    // Everything finished, across all torrents. Slow-ish (file checks), so
+    // call it off the main thread.
+    fun scan(): List<Item> {
+        val out = ArrayList<Item>()
+        val status = try { TorrentNative.getDetailedStatus() } catch (_: Throwable) { "" }
+        if (status.isBlank()) return out
+        val count = status.lines().count { it.isNotBlank() }
+
+        for (ti in 1..count) {
+            try {
+                val filesRaw = TorrentNative.getTorrentFilesByIndex(ti)
+                if (filesRaw.isBlank() || filesRaw == "Metadata not ready" ||
+                    filesRaw == "Invalid torrent" || filesRaw == "No files") continue
+                val save = TorrentNative.getTorrentSavePath(ti)
+                if (save.isBlank()) continue
+
+                val percent = HashMap<Int, Int>()
+                for (line in TorrentNative.getTorrentFileProgress(ti).lines()) {
+                    val parts = line.split("|", limit = 5)
+                    if (parts.size < 5) continue
+                    val idx = parts[0].toIntOrNull() ?: continue
+                    percent[idx] = parts[4].toIntOrNull() ?: 0
+                }
+
+                for (line in filesRaw.lines()) {
+                    val parts = line.split("|", limit = 3)
+                    if (parts.size < 3) continue
+                    val fi = parts[0].toIntOrNull() ?: continue
+                    if ((percent[fi] ?: 0) < 100) continue
+                    val f = File(save, parts[1])
+                    if (!f.isFile) continue
+                    out.add(Item(ti, fi, parts[1], f, f.length(), f.lastModified()))
+                }
+            } catch (_: Throwable) {
+            }
+        }
+        return out
+    }
+
+    // ---- durations (video/audio), remembered so they are only read once
+    private val durCache = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun durKey(item: Item): String =
+        item.file.absolutePath + "|" + item.size + "|" + item.modified
+
+    // -1 = not read yet, 0 = could not be read.
+    fun cachedDurationMs(context: android.content.Context, item: Item): Long {
+        val key = durKey(item)
+        durCache[key]?.let { return it }
+        val prefs = context.getSharedPreferences("library_durations", android.content.Context.MODE_PRIVATE)
+        if (prefs.contains(key)) {
+            val v = prefs.getLong(key, 0L)
+            durCache[key] = v
+            return v
+        }
+        return -1L
+    }
+
+    fun readDurationMs(context: android.content.Context, item: Item): Long {
+        val known = cachedDurationMs(context, item)
+        if (known >= 0L) return known
+        val d = try {
+            val r = android.media.MediaMetadataRetriever()
+            try {
+                r.setDataSource(item.file.absolutePath)
+                r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull() ?: 0L
+            } finally {
+                try { r.release() } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+        val key = durKey(item)
+        durCache[key] = d
+        context.getSharedPreferences("library_durations", android.content.Context.MODE_PRIVATE)
+            .edit().putLong(key, d).apply()
+        return d
+    }
+
+    fun formatDuration(ms: Long): String {
+        if (ms <= 0L) return ""
+        val total = ms / 1000
+        val h = total / 3600
+        val m = (total % 3600) / 60
+        val s = total % 60
+        return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+        else String.format(java.util.Locale.US, "%d:%02d", m, s)
+    }
+
+    // Renames through the engine. Returns null on success, otherwise the
+    // reason. The file itself is renamed a moment later by the engine.
+    fun rename(torrentIndex: Int, fileIndex: Int, newName: String): String? {
+        val n = newName.trim()
+        if (n.isEmpty()) return "Name cannot be empty"
+        if (n.contains('/') || n.contains('\\')) return "Name cannot contain / or \\"
+        try {
+            val filesRaw = TorrentNative.getTorrentFilesByIndex(torrentIndex)
+            var rel: String? = null
+            for (line in filesRaw.lines()) {
+                val parts = line.split("|", limit = 3)
+                if (parts.size < 3) continue
+                if (parts[0].toIntOrNull() == fileIndex) { rel = parts[1]; break }
+            }
+            if (rel == null) return "File not found"
+            val save = TorrentNative.getTorrentSavePath(torrentIndex)
+            val old = File(save, rel)
+            if (!old.isFile) return "File not found on the phone"
+            if (old.name == n) return "That is already the name"
+            if (File(old.parentFile, n).exists()) return "A file with that name already exists"
+            val slash = rel.lastIndexOf('/')
+            val newRel = if (slash >= 0) rel.substring(0, slash + 1) + n else n
+            return if (TorrentNative.renameTorrentFile(torrentIndex, fileIndex, newRel)) null
+            else "Could not rename file"
+        } catch (e: Throwable) {
+            return "Could not rename file"
         }
     }
 }

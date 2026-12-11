@@ -87,6 +87,10 @@ class MainActivity : AppCompatActivity() {
     private var selectMode = false
     private val selectedTorrents = mutableSetOf<Int>()
     private var skipMagnetSelection = false
+    // Bumped whenever a magnet wait starts or the user leaves to the main screen,
+    // so a wait that is still ticking from an earlier magnet can never open a
+    // selection screen the user already cancelled.
+    private var magnetWaitToken = 0
     // Index of a magnet that was added (paused) only to fetch its metadata
     // and has not been confirmed or cancelled yet. If the user leaves with
     // the system Back gesture instead of the Cancel button, that torrent
@@ -911,7 +915,16 @@ class MainActivity : AppCompatActivity() {
         // link, or a first-ever open), and non-null whenever this is a
         // recreation after the process died - so only act on the intent
         // in the first case.
-        if (savedInstanceState == null) {
+        // Opening the app from the recent-apps list (or right after an
+        // update) hands back the task's ORIGINAL launch intent - the old
+        // magnet link or .torrent - flagged "launched from history". That is
+        // not a new tap on a link, so it must not open the screen again.
+        val fromHistory =
+            (intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        if (fromHistory) {
+            Log.i("TorrentOrUI", "ignored old launch intent (opened from recent apps)")
+        }
+        if (savedInstanceState == null && !fromHistory) {
             handleIncomingIntent(intent)
         }
 
@@ -1441,6 +1454,17 @@ class MainActivity : AppCompatActivity() {
     // with no ACTION_VIEW data.
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
+        Log.i("TorrentOrUI", "handleIncomingIntent action=" + intent.action + " data=" + intent.data)
+
+        // A new torrent file, magnet link or notification tap: close the
+        // Streaming screen (the download carries on) so the screen that
+        // opens next is not hidden behind it.
+        if (intent.action == Intent.ACTION_VIEW ||
+            !intent.getStringExtra("OPEN_TORRENT_HASH").isNullOrBlank() ||
+            !intent.getStringExtra("OPEN_SCREEN").isNullOrBlank()
+        ) {
+            streamDialog?.dismiss()
+        }
 
         // Tap on a torrent notification: open that torrent's details.
         val openHash = intent.getStringExtra("OPEN_TORRENT_HASH")
@@ -1541,6 +1565,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showMainScreen() {
+        magnetWaitToken++
+        Log.i("TorrentOrUI", "showMainScreen")
         pendingMagnetIndex = -1
         rememberMainScroll()
 
@@ -2152,6 +2178,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val libraryButton = Button(this).apply {
+            text = "Library"
+            setOnClickListener {
+                showLibraryScreen()
+            }
+        }
+
         val rssButton = Button(this).apply {
             text = "RSS Feeds"
             setOnClickListener {
@@ -2337,6 +2370,9 @@ class MainActivity : AppCompatActivity() {
         TabIcons.apply(speedLimitsButton, "speed")
         TabIcons.apply(storageSpaceButton, "storage")
         TabIcons.apply(saveFolderButton, "folder")
+        // Drawn twice as large as the other icons: it holds the books, a film
+        // frame and a music note, each as big as a normal icon.
+        TabIcons.apply(libraryButton, "library", 44, 8)
         TabIcons.apply(rssButton, "rss")
         TabIcons.apply(executionLogButton, "log")
         TabIcons.apply(notificationSettingsButton, "comment")
@@ -2429,6 +2465,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(speedLimitsButton)
         root.addView(storageSpaceButton)
         root.addView(saveFolderButton)
+        root.addView(libraryButton)
         root.addView(rssButton)
         root.addView(executionLogButton)
         root.addView(notificationSettingsButton)
@@ -2944,6 +2981,427 @@ class MainActivity : AppCompatActivity() {
 
     // The list of feeds. A tap on a feed opens that feed in its own screen.
     // -------------------------------------------------------------- Online Search
+
+    // ------------------------------------------------------------ Library
+    // Every finished file of every torrent in one list: tabs All / Video /
+    // Audio / Other, sorting, search, and a long-press menu (Open, Share,
+    // Rename, Delete, Show location). Rename goes through the torrent engine
+    // so the torrent keeps seeing the file.
+    private var libraryGen = 0
+
+    private fun showLibraryScreen() {
+        stopNetworkFeaturesAutoRefresh()
+        stopStorageAutoRefresh()
+        stopGlobalStatsAutoRefresh()
+        stopRssUiRefresh()
+        stopLogUiRefresh()
+
+        currentDetailsTab = ""
+        currentDetailsTorrentIndex = -1
+        currentDetailsContentText = null
+        currentDetailsFileListLayout = null
+
+        val gen = ++libraryGen
+        val density = resources.displayMetrics.density
+        fun dp(v: Int) = (v * density).toInt()
+
+        var items: List<LibraryScanner.Item> = emptyList()
+        var shown: List<LibraryScanner.Item> = emptyList()
+        var tab = "all"
+        var sortKey = "date"
+        var sortDesc = true
+        var query = ""
+        var scanning = true
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(32, 32, 32, 32)
+            setBackgroundColor(bgColor())
+        }
+
+        val title = TextView(this).apply {
+            text = "Library"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+            setPadding(0, 0, 0, 8)
+        }
+
+        val countText = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(0, 8, 0, 4)
+        }
+
+        val searchBox = EditText(this).apply {
+            hint = "Search the library"
+            setHintTextColor(Color.LTGRAY)
+            setTextColor(Color.WHITE)
+            isSingleLine = true
+        }
+
+        val listView = ListView(this).apply {
+            divider = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            dividerHeight = dp(6)
+            setSelector(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+            cacheColorHint = Color.TRANSPARENT
+        }
+
+        fun actionLabel(item: LibraryScanner.Item): String = when {
+            item.kind != "other" -> "Play"
+            item.ext == "apk" -> "Install"
+            else -> "Open"
+        }
+
+        fun iconFor(item: LibraryScanner.Item): String = when {
+            item.kind == "video" -> "stream"
+            item.kind == "audio" -> "music"
+            item.ext == "apk" -> "download"
+            else -> "files"
+        }
+
+        // Buttons on this screen get a black outline (a custom background, so
+        // the theme restyle leaves them alone).
+        fun blackOutline(b: Button) {
+            val stroke = maxOf(2, dp(2))
+            val normal = android.graphics.drawable.GradientDrawable().apply {
+                setColor(cardColor())
+                cornerRadius = 8f * density
+                setStroke(stroke, Color.BLACK)
+            }
+            val pressedLook = android.graphics.drawable.GradientDrawable().apply {
+                setColor(pressedFillColor())
+                cornerRadius = 8f * density
+                setStroke(stroke, Color.BLACK)
+            }
+            b.background = android.graphics.drawable.StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), pressedLook)
+                addState(intArrayOf(), normal)
+            }
+            b.setTextColor(normalButtonTextColors())
+        }
+
+        fun subLine(item: LibraryScanner.Item): String {
+            val parts = mutableListOf<String>()
+            parts.add(
+                java.text.SimpleDateFormat("dd-MMM-yyyy", java.util.Locale.US)
+                    .format(java.util.Date(item.modified))
+            )
+            parts.add(formatSize(item.size))
+            if (item.kind != "other") {
+                val dur = LibraryScanner.cachedDurationMs(this, item)
+                val label = LibraryScanner.formatDuration(dur)
+                if (label.isNotEmpty()) parts.add(label)
+            } else {
+                parts.add(item.typeLabel)
+            }
+            return parts.joinToString(" · ")
+        }
+
+        var reload: () -> Unit = {}
+
+        fun renameItem(item: LibraryScanner.Item) {
+            val input = EditText(this).apply {
+                setText(item.name)
+                setSelection(item.file.nameWithoutExtension.length)
+            }
+
+            IconDialogBuilder(this)
+                .setTitle("Rename file")
+                .setView(input)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Rename") { _, _ ->
+                    val err = LibraryScanner.rename(
+                        item.torrentIndex, item.fileIndex, input.text.toString()
+                    )
+                    if (err != null) {
+                        Toast.makeText(this, err, Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this, "Renaming...", Toast.LENGTH_SHORT).show()
+                        // The engine renames the file a moment later.
+                        listView.postDelayed({ reload() }, 900)
+                    }
+                }
+                .showTracked()
+        }
+
+        fun deleteItem(item: LibraryScanner.Item) {
+            IconDialogBuilder(this)
+                .setTitle("Delete file?")
+                .setMessage(item.name)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Delete") { _, _ ->
+                    val ok = try { item.file.delete() } catch (_: Throwable) { false }
+                    if (ok) {
+                        Toast.makeText(this, "File deleted", Toast.LENGTH_SHORT).show()
+                        reload()
+                    } else {
+                        Toast.makeText(this, "Could not delete file", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .show()
+        }
+
+        fun showLocation(item: LibraryScanner.Item) {
+            val folder = item.file.parentFile?.absolutePath ?: item.file.absolutePath
+            IconDialogBuilder(this)
+                .setTitle("Location")
+                .setMessage(folder)
+                .setNegativeButton("Close", null)
+                .setPositiveButton("Copy path") { _, _ ->
+                    val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    cm.setPrimaryClip(android.content.ClipData.newPlainText("path", folder))
+                    Toast.makeText(this, "Path copied", Toast.LENGTH_SHORT).show()
+                }
+                .show()
+        }
+
+        fun itemMenu(item: LibraryScanner.Item) {
+            val options = listOf(
+                Choice("Open", "Opens it with another app", "files"),
+                Choice("Share", "Sends it to another app", "share"),
+                Choice("Rename", "Changes the file name", "edit"),
+                Choice("Delete", "Removes the file from the phone", "trashred"),
+                Choice("Show location", "Shows the folder it is in", "folder")
+            )
+            showChoiceDialog(item.name, "File", options) { which ->
+                when (which) {
+                    0 -> openDownloadedFile(item.file)
+                    1 -> shareDownloadedFile(item.file)
+                    2 -> renameItem(item)
+                    3 -> deleteItem(item)
+                    4 -> showLocation(item)
+                }
+            }
+        }
+
+        val adapter = object : BaseAdapter() {
+            override fun getCount(): Int = shown.size
+            override fun getItem(position: Int): Any = shown[position]
+            override fun getItemId(position: Int): Long = position.toLong()
+
+            override fun getView(
+                position: Int,
+                convertView: android.view.View?,
+                parent: android.view.ViewGroup?
+            ): android.view.View {
+                val item = shown[position]
+                val row = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    setPadding(dp(10), dp(8), dp(10), dp(8))
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(cardColor())
+                        setStroke(2, Color.BLACK)
+                    }
+                }
+
+                row.addView(ImageView(this@MainActivity).apply {
+                    setImageDrawable(
+                        TabIcons.inlineDrawable(TextView(this@MainActivity), iconFor(item), 30)
+                    )
+                    layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+                })
+
+                val texts = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(10), 0, dp(6), 0)
+                }
+                texts.addView(TextView(this@MainActivity).apply {
+                    text = item.name
+                    textSize = 14f
+                    setTextColor(Color.WHITE)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                })
+                texts.addView(TextView(this@MainActivity).apply {
+                    text = subLine(item)
+                    textSize = 11f
+                    setTextColor(Color.LTGRAY)
+                })
+                row.addView(
+                    texts,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                )
+
+                row.addView(Button(this@MainActivity).apply {
+                    text = actionLabel(item)
+                    blackOutline(this)
+                    isAllCaps = false
+                    isFocusable = false
+                    isFocusableInTouchMode = false
+                    setOnClickListener { openDownloadedFile(item.file) }
+                    setOnLongClickListener { itemMenu(item); true }
+                })
+
+                return row
+            }
+        }
+        listView.adapter = adapter
+
+        fun refilter() {
+            var l = items.filter {
+                when (tab) {
+                    "video" -> it.kind == "video"
+                    "audio" -> it.kind == "audio"
+                    "other" -> it.kind == "other"
+                    else -> true
+                }
+            }
+            if (query.isNotBlank()) {
+                val q = query.trim().lowercase()
+                l = l.filter { it.name.lowercase().contains(q) }
+            }
+            val cmp: Comparator<LibraryScanner.Item> = when (sortKey) {
+                "name" -> compareBy<LibraryScanner.Item> { it.name.lowercase() }
+                "size" -> compareBy<LibraryScanner.Item> { it.size }
+                "type" -> compareBy<LibraryScanner.Item>({ it.typeLabel }, { it.name.lowercase() })
+                "duration" -> compareBy<LibraryScanner.Item> {
+                    LibraryScanner.cachedDurationMs(this, it).coerceAtLeast(0L)
+                }
+                else -> compareBy<LibraryScanner.Item> { it.modified }
+            }
+            l = l.sortedWith(cmp)
+            if (sortDesc) l = l.reversed()
+            shown = l
+            countText.text = if (scanning) "Looking for finished files..."
+            else "Count: ${shown.size}"
+            adapter.notifyDataSetChanged()
+        }
+
+        val tabNames = linkedMapOf("all" to "All", "video" to "Video", "audio" to "Audio", "other" to "Other")
+        val tabButtons = LinkedHashMap<String, Button>()
+        val sortNames = linkedMapOf(
+            "date" to "Date", "name" to "Name", "size" to "Size",
+            "type" to "Type", "duration" to "Duration"
+        )
+        val sortButtons = LinkedHashMap<String, Button>()
+
+        fun updateChips() {
+            for ((k, b) in tabButtons) {
+                b.text = if (k == tab) "[${tabNames[k]}]" else tabNames[k]
+            }
+            for ((k, b) in sortButtons) {
+                b.text = if (k == sortKey) {
+                    sortNames[k] + (if (sortDesc) " ▼" else " ▲")
+                } else sortNames[k]
+            }
+        }
+
+        val tabRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((k, label) in tabNames) {
+            val b = Button(this).apply {
+                text = label
+                blackOutline(this)
+                isAllCaps = false
+                setOnClickListener {
+                    tab = k
+                    updateChips()
+                    refilter()
+                }
+            }
+            tabButtons[k] = b
+            tabRow.addView(
+                b,
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            )
+        }
+
+        val sortRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for ((k, label) in sortNames) {
+            val b = Button(this).apply {
+                text = label
+                blackOutline(this)
+                isAllCaps = false
+                setOnClickListener {
+                    if (sortKey == k) {
+                        sortDesc = !sortDesc
+                    } else {
+                        sortKey = k
+                        sortDesc = (k == "date" || k == "size" || k == "duration")
+                    }
+                    updateChips()
+                    refilter()
+                }
+            }
+            sortButtons[k] = b
+            sortRow.addView(b)
+        }
+
+        searchBox.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                query = s?.toString() ?: ""
+                refilter()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+
+        listView.setOnItemClickListener { _, _, position, _ ->
+            shown.getOrNull(position)?.let { openDownloadedFile(it.file) }
+        }
+        listView.setOnItemLongClickListener { _, _, position, _ ->
+            shown.getOrNull(position)?.let { itemMenu(it) }
+            true
+        }
+
+        fun fillDurations(list: List<LibraryScanner.Item>) {
+            val media = list.filter {
+                it.kind != "other" && LibraryScanner.cachedDurationMs(this, it) < 0L
+            }
+            if (media.isEmpty()) return
+            Thread {
+                var n = 0
+                for (item in media) {
+                    if (libraryGen != gen) break
+                    LibraryScanner.readDurationMs(this, item)
+                    n++
+                    if (n % 20 == 0) runOnUiThread { if (libraryGen == gen) refilter() }
+                }
+                runOnUiThread { if (libraryGen == gen) refilter() }
+            }.apply { isDaemon = true }.start()
+        }
+
+        reload = {
+            scanning = true
+            refilter()
+            Thread {
+                val found = try { LibraryScanner.scan() } catch (_: Throwable) { emptyList() }
+                runOnUiThread {
+                    if (libraryGen == gen) {
+                        items = found
+                        scanning = false
+                        refilter()
+                        fillDurations(found)
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+        }
+
+        val backButton = Button(this).apply {
+            text = "Back"
+            setOnClickListener { showMainScreen() }
+        }
+
+        updateChips()
+
+        root.addView(title)
+        root.addView(tabRow)
+        root.addView(horizontalScrollFor(sortRow))
+        root.addView(searchBox)
+        root.addView(countText)
+        root.addView(
+            listView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+        root.addView(backButton)
+
+        setContentView(root)
+        reload()
+    }
 
     private fun showOnlineSearchScreen() {
         stopNetworkFeaturesAutoRefresh()
@@ -6633,10 +7091,72 @@ class MainActivity : AppCompatActivity() {
     // screen pass the folder the torrent will actually land in (a custom
     // per-torrent folder), so the free-space check reflects where the
     // files are really going.
+    // Layout helpers for the two file-selection screens: two buttons side by
+    // side, a thin divider, and a bottom block that scrolls on its own if it
+    // ever gets taller than half the screen (so the file list always keeps
+    // room).
+    // A checkbox whose label starts with a small coloured picture (used for
+    // the three options on the file-selection screens).
+    private fun optionCheckBox(label: String, icon: String): CheckBox {
+        return CheckBox(this).apply {
+            val d = TabIcons.inlineDrawable(this, icon, 22)
+            if (d != null) {
+                val sb = android.text.SpannableStringBuilder("\uFFFC  ")
+                sb.setSpan(
+                    CenteredImageSpan(d), 0, 1,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                sb.append(label)
+                text = sb
+            } else {
+                text = label
+            }
+            setTextColor(Color.WHITE)
+            isChecked = false
+        }
+    }
+
+    private fun buttonPairRow(a: android.view.View, b: android.view.View): LinearLayout {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(a, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(b, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        }
+    }
+
+    private fun pinnedDivider(): android.view.View {
+        return android.view.View(this).apply {
+            setBackgroundColor(outlineColor())
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                3
+            ).apply { setMargins(0, 8, 0, 8) }
+        }
+    }
+
+    private fun cappedScroll(content: android.view.View): ScrollView {
+        val activity = this
+        val scrollView = object : ScrollView(activity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val cap = (activity.resources.displayMetrics.heightPixels * 0.5f).toInt()
+                super.onMeasure(
+                    widthMeasureSpec,
+                    android.view.View.MeasureSpec.makeMeasureSpec(
+                        cap,
+                        android.view.View.MeasureSpec.AT_MOST
+                    )
+                )
+            }
+        }
+        scrollView.addView(content)
+        return scrollView
+    }
+
     private fun confirmLowDiskSpaceThenRun(
         ignoreLowSpace: Boolean,
         targetPath: String = getGlobalSaveFolder(),
         neededBytes: Long = 0L,
+        stream: Boolean = false,
         onContinue: () -> Unit
     ) {
         if (ignoreLowSpace) {
@@ -6658,16 +7178,24 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        val needText = if (neededBytes > 0L) " This download needs ${formatSize(neededBytes)}." else ""
+        val needText = if (neededBytes > 0L) {
+            if (stream) " The files you selected need ${formatSize(neededBytes)}."
+            else " This download needs ${formatSize(neededBytes)}."
+        } else ""
+
+        val message = if (stream) {
+            "Only ${formatSize(free)} free on this device.$needText " +
+                    "Streaming downloads all of them, so it may fail if space runs out. Stream anyway?"
+        } else {
+            "Only ${formatSize(free)} free on this device.$needText " +
+                    "This download may fail if space runs out. Continue anyway?"
+        }
 
         IconDialogBuilder(this)
             .setIcon(TabIcons.inlineDrawable(TextView(this), "lowstorage", 32))
             .setTitle("Low Disk Space")
-            .setMessage(
-                "Only ${formatSize(free)} free on this device.$needText " +
-                        "This download may fail if space runs out. Continue anyway?"
-            )
-            .setPositiveButton("Continue") { _, _ -> onContinue() }
+            .setMessage(message)
+            .setPositiveButton(if (stream) "Stream anyway" else "Continue") { _, _ -> onContinue() }
             .setNegativeButton("Cancel", null)
             .show()
     }
@@ -8590,6 +9118,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         skipMagnetSelection = false
+        Log.i("TorrentOrUI", "showMagnetMetadataScreen")
 
         // Feature 5: the handle has to be created now (paused) just to
         // fetch metadata, before the user has had a chance to pick a
@@ -8682,23 +9211,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val sequentialCheckBox = CheckBox(this).apply {
-            text = "Sequential Download"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val sequentialCheckBox = optionCheckBox("Sequential Download", "sequential")
 
-        val firstLastCheckBox = CheckBox(this).apply {
-            text = "Download first and last pieces first"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val firstLastCheckBox = optionCheckBox("Download first and last pieces first", "flag")
 
-        val ignoreLowSpaceCheckBox = CheckBox(this).apply {
-            text = "Ignore low storage space"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val ignoreLowSpaceCheckBox = optionCheckBox("Ignore low storage space", "lowstorage")
 
         val downloadNowButton = Button(this).apply {
             text = "Download All Without Waiting"
@@ -8737,6 +9254,7 @@ class MainActivity : AppCompatActivity() {
             text = "Cancel"
             tag = "back_button"
             setOnClickListener {
+                Log.i("TorrentOrUI", "Cancel on magnet wait screen, index=" + torrentIndex)
                 skipMagnetSelection = true
                 TorrentNative.removeTorrent(torrentIndex, false)
                 showMainScreen()
@@ -8789,16 +9307,21 @@ class MainActivity : AppCompatActivity() {
             }
         }, 450L)
 
-        waitForMagnetMetadata(torrentIndex, magnet, onAdded)
+        waitForMagnetMetadata(torrentIndex, magnet, onAdded, ++magnetWaitToken)
     }
 
     private fun waitForMagnetMetadata(
         torrentIndex: Int,
         magnet: String,
-        onAdded: (() -> Unit)? = null
+        onAdded: (() -> Unit)? = null,
+        token: Int = magnetWaitToken
     ) {
         handler.postDelayed(object : Runnable {
             override fun run() {
+                if (token != magnetWaitToken) {
+                    Log.i("TorrentOrUI", "magnet wait dropped (stale)")
+                    return
+                }
                 val files = try {
                     TorrentNative.getTorrentFilesByIndex(torrentIndex)
                 } catch (e: Throwable) {
@@ -8816,6 +9339,7 @@ class MainActivity : AppCompatActivity() {
                         return
                     }
 
+                    Log.i("TorrentOrUI", "magnet metadata ready, opening selection for index " + torrentIndex)
                     showMagnetFileSelection(torrentIndex, magnet, files, onAdded)
                 } else {
                     if (!skipMagnetSelection) {
@@ -8832,6 +9356,7 @@ class MainActivity : AppCompatActivity() {
         fileData: String,
         onAdded: (() -> Unit)? = null
     ) {
+        Log.i("TorrentOrUI", "showMagnetFileSelection index=" + torrentIndex, Throwable("caller"))
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 32, 32, 32)
@@ -8976,23 +9501,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val sequentialCheckBox = CheckBox(this).apply {
-            text = "Sequential Download"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val sequentialCheckBox = optionCheckBox("Sequential Download", "sequential")
 
-        val firstLastCheckBox = CheckBox(this).apply {
-            text = "Download first and last pieces first"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val firstLastCheckBox = optionCheckBox("Download first and last pieces first", "flag")
 
-        val ignoreLowSpaceCheckBox = CheckBox(this).apply {
-            text = "Ignore low storage space"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val ignoreLowSpaceCheckBox = optionCheckBox("Ignore low storage space", "lowstorage")
 
         val downloadSelected = Button(this).apply {
             text = "Download Selected"
@@ -9077,18 +9590,26 @@ class MainActivity : AppCompatActivity() {
                 val chosen: Set<Int> = if (selected.isEmpty()) allIndexes.toSet() else selected.toSet()
                 val indexes = chosen.sorted().joinToString(",")
 
-                // The torrent is only added once a file is really chosen to
-                // stream (and any low-space question is answered "Stream
-                // anyway"). Cancelling either dialog leaves nothing added.
-                launchStream(torrentIndex, chosen) {
-                    applySequentialDownloadForHash(getSafeTorrentHashForAction(torrentIndex), true)
+                // Streaming starts downloading every selected file, so the
+                // low-space question covers the whole selection (130 GB
+                // selected is a problem even if the streamed episode is
+                // small). Cancelling any dialog leaves nothing added.
+                confirmLowDiskSpaceThenRun(
+                    ignoreLowSpaceCheckBox.isChecked,
+                    targetPath = currentSaveFolder,
+                    neededBytes = chosen.sumOf { sizeByIndex[it] ?: 0L },
+                    stream = true
+                ) {
+                    launchStream(torrentIndex, chosen) {
+                        applySequentialDownloadForHash(getSafeTorrentHashForAction(torrentIndex), true)
 
-                    saveMagnetOnly(magnet)
-                    TorrentNative.setTorrentFilePriorities(torrentIndex, indexes)
-                    saveFileSelectionForTorrent(torrentIndex, chosen)
-                    TorrentNative.resumeTorrent(torrentIndex)
-                    onAdded?.invoke()
-                    showMainScreen()
+                        saveMagnetOnly(magnet)
+                        TorrentNative.setTorrentFilePriorities(torrentIndex, indexes)
+                        saveFileSelectionForTorrent(torrentIndex, chosen)
+                        TorrentNative.resumeTorrent(torrentIndex)
+                        onAdded?.invoke()
+                        showMainScreen()
+                    }
                 }
             }
         }
@@ -9097,33 +9618,53 @@ class MainActivity : AppCompatActivity() {
             text = "Cancel"
             tag = "back_button"
             setOnClickListener {
+                Log.i("TorrentOrUI", "Cancel on magnet selection screen, index=" + torrentIndex)
                 TorrentNative.removeTorrent(torrentIndex, false)
                 showMainScreen()
             }
         }
 
-        container.addView(title)
-        container.addView(selectButtonsRow)
-        container.addView(scroll)
-        container.addView(saveFolderText)
-        container.addView(changeSaveFolderButton)
-        container.addView(sequentialCheckBox)
-        container.addView(firstLastCheckBox)
-        container.addView(ignoreLowSpaceCheckBox)
-        container.addView(downloadSelected)
-        container.addView(downloadAll)
+        // Select All / Select None stay at the top; the save folder, the
+        // three options and the buttons stay at the bottom; only the file
+        // list in between scrolls.
         TabIcons.apply(streamNow, "stream", 18, 6)
-        container.addView(streamNow)
-        container.addView(cancel)
 
-        val outerScroll = ScrollView(this).apply {
-            addView(container)
+        selectAllButton.layoutParams =
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        selectNoneButton.layoutParams =
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+        val bottomBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(saveFolderText)
+            addView(changeSaveFolderButton)
+            addView(sequentialCheckBox)
+            addView(firstLastCheckBox)
+            addView(ignoreLowSpaceCheckBox)
+            addView(downloadSelected)
+            addView(downloadAll)
+            addView(streamNow)
+            addView(cancel)
         }
 
-        setContentView(outerScroll)
+        container.addView(title)
+        container.addView(selectButtonsRow)
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+        container.addView(pinnedDivider())
+        container.addView(cappedScroll(bottomBlock))
+
+        setContentView(container)
     }
 
     private fun showTorrentFileSelection(filePath: String, onAdded: (() -> Unit)? = null) {
+        Log.i("TorrentOrUI", "showTorrentFileSelection " + filePath, Throwable("caller"))
         try {
             val hash = TorrentNative.getTorrentFileHash(filePath)
 
@@ -9259,23 +9800,11 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val sequentialCheckBox = CheckBox(this).apply {
-            text = "Sequential Download"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val sequentialCheckBox = optionCheckBox("Sequential Download", "sequential")
 
-        val firstLastCheckBox = CheckBox(this).apply {
-            text = "Download first and last pieces first"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val firstLastCheckBox = optionCheckBox("Download first and last pieces first", "flag")
 
-        val ignoreLowSpaceCheckBox = CheckBox(this).apply {
-            text = "Ignore low storage space"
-            setTextColor(Color.WHITE)
-            isChecked = false
-        }
+        val ignoreLowSpaceCheckBox = optionCheckBox("Ignore low storage space", "lowstorage")
 
         // The torrent handle doesn't exist yet at this point - it's only
         // created once TorrentService receives the Intent below - so this
@@ -9365,30 +9894,41 @@ class MainActivity : AppCompatActivity() {
         val streamNow = Button(this).apply {
             text = "Stream"
             setOnClickListener {
-                persistSequentialDownloadChoice(true)
+                // Streaming downloads every selected file (all of them when
+                // nothing is ticked), so check the space for that total.
+                val streamIndexes: Set<Int> = if (selected.isEmpty()) allIndexes.toSet() else selected.toSet()
 
-                val intent = Intent(this@MainActivity, TorrentService::class.java)
-                intent.putExtra("TORRENT_PATH", filePath)
-                if (selected.isNotEmpty()) {
-                    intent.putExtra("SELECTED_INDEXES", selected.sorted().joinToString(","))
-                }
-                intent.putExtra("SAVE_PATH", selectedSaveFolder)
+                confirmLowDiskSpaceThenRun(
+                    ignoreLowSpaceCheckBox.isChecked,
+                    targetPath = selectedSaveFolder,
+                    neededBytes = streamIndexes.sumOf { sizeByIndex[it] ?: 0L },
+                    stream = true
+                ) {
+                    persistSequentialDownloadChoice(true)
 
-                val hash = try {
-                    TorrentNative.getTorrentFileHash(filePath)
-                } catch (_: Throwable) {
-                    ""
-                }
+                    val intent = Intent(this@MainActivity, TorrentService::class.java)
+                    intent.putExtra("TORRENT_PATH", filePath)
+                    if (selected.isNotEmpty()) {
+                        intent.putExtra("SELECTED_INDEXES", selected.sorted().joinToString(","))
+                    }
+                    intent.putExtra("SAVE_PATH", selectedSaveFolder)
 
-                startTorrentService(intent)
-                onAdded?.invoke()
-                showMainScreen()
+                    val hash = try {
+                        TorrentNative.getTorrentFileHash(filePath)
+                    } catch (_: Throwable) {
+                        ""
+                    }
 
-                if (hash.isBlank()) {
-                    Toast.makeText(this@MainActivity, "Added - open it and tap Stream", Toast.LENGTH_LONG).show()
-                } else {
-                    Toast.makeText(this@MainActivity, "Adding torrent - streaming starts when it is ready", Toast.LENGTH_LONG).show()
-                    streamWhenReady(hash, if (selected.isEmpty()) null else selected.toSet())
+                    startTorrentService(intent)
+                    onAdded?.invoke()
+                    showMainScreen()
+
+                    if (hash.isBlank()) {
+                        Toast.makeText(this@MainActivity, "Added - open it and tap Stream", Toast.LENGTH_LONG).show()
+                    } else {
+                        Toast.makeText(this@MainActivity, "Adding torrent - streaming starts when it is ready", Toast.LENGTH_LONG).show()
+                        streamWhenReady(hash, if (selected.isEmpty()) null else selected.toSet())
+                    }
                 }
             }
         }
@@ -9398,28 +9938,49 @@ class MainActivity : AppCompatActivity() {
         val back = Button(this).apply {
             text = "Cancel"
             tag = "back_button"
-            setOnClickListener { showMainScreen() }
+            setOnClickListener {
+                Log.i("TorrentOrUI", "Cancel on torrent file selection screen")
+                showMainScreen()
+            }
+        }
+
+        // Select All / Select None stay at the top; the save folder, the
+        // three options and the buttons stay at the bottom; only the file
+        // list in between scrolls.
+        TabIcons.apply(streamNow, "stream", 18, 6)
+
+        selectAllButton.layoutParams =
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        selectNoneButton.layoutParams =
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+
+        val bottomBlock = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(saveFolderText)
+            addView(changeSaveFolderButton)
+            addView(sequentialCheckBox)
+            addView(firstLastCheckBox)
+            addView(ignoreLowSpaceCheckBox)
+            addView(downloadSelected)
+            addView(downloadAll)
+            addView(streamNow)
+            addView(back)
         }
 
         container.addView(title)
         container.addView(selectButtonsRow)
-        container.addView(scroll)
-        container.addView(saveFolderText)
-        container.addView(changeSaveFolderButton)
-        container.addView(sequentialCheckBox)
-        container.addView(firstLastCheckBox)
-        container.addView(ignoreLowSpaceCheckBox)
-        container.addView(downloadSelected)
-        container.addView(downloadAll)
-        TabIcons.apply(streamNow, "stream", 18, 6)
-        container.addView(streamNow)
-        container.addView(back)
+        container.addView(
+            scroll,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        )
+        container.addView(pinnedDivider())
+        container.addView(cappedScroll(bottomBlock))
 
-        val outerScroll = ScrollView(this).apply {
-            addView(container)
-        }
-
-        setContentView(outerScroll)
+        setContentView(container)
     }
 
 
@@ -9465,8 +10026,9 @@ class MainActivity : AppCompatActivity() {
         val videos = cands.filter { it.isVideo }.sortedByDescending { it.size }
         val audios = cands.filter { !it.isVideo }.sortedBy { it.name.lowercase() }
 
-        if (videos.isNotEmpty() && audios.isNotEmpty()) {
-            // Both kinds in this torrent: let the user pick what to play.
+        if (videos.size + audios.size > 1) {
+            // More than one playable file (several episodes, or video plus
+            // audio): let the user pick what to play.
             val list = videos + audios
             val labels = list.map {
                 Choice(
@@ -9495,7 +10057,7 @@ class MainActivity : AppCompatActivity() {
                 .setPositiveButton("Stream anyway") { _, _ ->
                     StreamSupport.allowLowSpace(torrentIndex, c.idx)
                     beforeStart?.invoke()
-                    openStreamPlayer(torrentIndex, c.idx, c.name, c.isVideo)
+                    showStreamScreen(torrentIndex, c.idx, c.name, c.isVideo)
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
@@ -9503,7 +10065,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         beforeStart?.invoke()
-        openStreamPlayer(torrentIndex, c.idx, c.name, c.isVideo)
+        showStreamScreen(torrentIndex, c.idx, c.name, c.isVideo)
     }
 
     // Shows any file as plain text in a text viewer or the browser, even while
@@ -9526,7 +10088,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun openStreamPlayer(torrentIndex: Int, fileIdx: Int, fileName: String, isVideo: Boolean) {
+    private fun openStreamPlayer(torrentIndex: Int, fileIdx: Int, fileName: String, isVideo: Boolean, showNote: Boolean = true) {
         val url = StreamServer.urlFor(torrentIndex, fileIdx, fileName)
         if (url == null) {
             Toast.makeText(this, "Could not start the stream server", Toast.LENGTH_LONG).show()
@@ -9534,15 +10096,342 @@ class MainActivity : AppCompatActivity() {
         }
 
         val view = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(Uri.parse(url), if (isVideo) "video/*" else "audio/*")
+            // Audio is also sent as "video/*": VLC (and some other players)
+            // treat "audio/*" as "play in the background" and never open their
+            // screen, but a "video/*" link opens the full player, which plays
+            // audio files just the same.
+            setDataAndType(Uri.parse(url), "video/*")
+        }
+
+        val chooser = Intent.createChooser(view, "Stream with")
+        if (!isVideo) {
+            // Players that only handle audio would be missing from a
+            // video-only list, so add them (each one opens with "audio/*").
+            try {
+                val audioView = Intent(Intent.ACTION_VIEW).apply {
+                    setDataAndType(Uri.parse(url), "audio/*")
+                }
+                val videoPackages = packageManager.queryIntentActivities(view, 0)
+                    .map { it.activityInfo.packageName }.toSet()
+                val extra = packageManager.queryIntentActivities(audioView, 0)
+                    .map { it.activityInfo.packageName }
+                    .distinct()
+                    .filter { it !in videoPackages && it != packageName }
+                    .map { pkg -> Intent(audioView).apply { setPackage(pkg) } }
+                if (extra.isNotEmpty()) {
+                    chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, extra.toTypedArray())
+                }
+            } catch (_: Throwable) {
+            }
         }
 
         try {
-            startActivity(Intent.createChooser(view, "Stream with"))
-            Toast.makeText(this, "Buffering the first pieces - this can take a moment", Toast.LENGTH_LONG).show()
+            startActivity(chooser)
+            // The "buffering" note only makes sense while the file is still
+            // incomplete and the player was opened before the buffer was full.
+            val complete = try {
+                val r = TorrentNative.streamStatus(torrentIndex, fileIdx, 0L).split("|")
+                r.size > 9 && r[0] == "OK" &&
+                    (r[9].toLongOrNull() ?: 0L) >= (r[1].toLongOrNull() ?: Long.MAX_VALUE)
+            } catch (_: Throwable) {
+                false
+            }
+            if (showNote && !complete) {
+                Toast.makeText(this, "Buffering the first pieces - this can take a moment", Toast.LENGTH_LONG).show()
+            }
         } catch (_: Throwable) {
             Toast.makeText(this, "No media player app found", Toast.LENGTH_LONG).show()
         }
+    }
+
+    // The Streaming screen: shown when Stream is tapped. A ring shows how much
+    // of the start of the file (plus the index at its end) is already
+    // downloaded; your player opens by itself when that is ready, or earlier
+    // with Play now. Below it: progress, speed, a piece map (green = done,
+    // yellow = downloading now, grey = missing), completed size, peers,
+    // pieces and status, refreshed every second.
+    private var streamDialog: android.app.Dialog? = null
+
+    private fun showStreamScreen(torrentIndex: Int, fileIdx: Int, fileName: String, isVideo: Boolean) {
+        val density = resources.displayMetrics.density
+        fun dp(v: Int): Int = (v * density).toInt()
+
+        val dialog = android.app.Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        var launched = false
+
+        val soft = Color.rgb(183, 201, 238)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(28), dp(18), dp(16))
+            setBackgroundColor(bgColor())
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Streaming"
+            textSize = 24f
+            setTextColor(Color.WHITE)
+        })
+        root.addView(TextView(this).apply {
+            text = fileName
+            textSize = 13f
+            setTextColor(soft)
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        val ring = StreamBufferRingView(
+            this,
+            androidx.core.graphics.ColorUtils.blendARGB(bgColor(), Color.BLACK, 0.35f),
+            Color.rgb(143, 211, 255)
+        )
+        root.addView(ring, LinearLayout.LayoutParams(dp(130), dp(130)).apply {
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            topMargin = dp(6)
+        })
+
+        val ringLabel = TextView(this).apply {
+            text = if (isVideo) "Buffering the start of the video" else "Buffering the start of the audio"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, dp(8), 0, 0)
+        }
+        val ringSub = TextView(this).apply {
+            text = "Your player opens by itself when it is ready"
+            textSize = 12f
+            setTextColor(soft)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 0, 0, dp(16))
+        }
+        root.addView(ringLabel)
+        root.addView(ringSub)
+
+        val progressText = TextView(this).apply {
+            text = "Download progress: 0%"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+        }
+        val speedText = TextView(this).apply {
+            text = ""
+            textSize = 14f
+            setTextColor(Color.WHITE)
+        }
+        val progressRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(progressText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(speedText)
+        }
+        root.addView(progressRow)
+
+        val pieceMap = StreamPieceMapView(this)
+        root.addView(pieceMap, LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(26)
+        ).apply { topMargin = dp(6) })
+
+        val legend = android.text.SpannableStringBuilder().apply {
+            fun square(color: Int, label: String) {
+                val start = length
+                append("\u25A0")
+                setSpan(
+                    android.text.style.ForegroundColorSpan(color), start, length,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                append(" $label    ")
+            }
+            square(Color.rgb(46, 158, 46), "downloaded")
+            square(Color.rgb(255, 235, 59), "downloading now")
+            square(Color.rgb(201, 204, 209), "missing")
+        }
+        root.addView(TextView(this).apply {
+            text = legend
+            textSize = 11f
+            setTextColor(soft)
+            setPadding(0, dp(4), 0, dp(12))
+        })
+
+        fun infoLine(): TextView = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            setPadding(0, dp(2), 0, dp(2))
+        }
+        val completedText = infoLine().apply { text = "Completed: -" }
+        val peersText = infoLine().apply { text = "Active peers: -" }
+        val piecesText = infoLine().apply { text = "Pieces: -" }
+        val statusText = infoLine().apply { text = "Status: Starting" }
+        root.addView(completedText)
+        root.addView(peersText)
+        root.addView(piecesText)
+        root.addView(statusText)
+
+        fun styledButton(label: String): TextView = TextView(this).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+            setPadding(dp(20), dp(11), dp(20), dp(11))
+            isClickable = true
+
+            // Normal look and a clearly different pressed look (lighter fill,
+            // thick white outline), kept for a moment after the finger lifts.
+            fun look(pressed: Boolean) {
+                background = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(
+                        if (pressed) androidx.core.graphics.ColorUtils.blendARGB(cardColor(), Color.WHITE, 0.45f)
+                        else cardColor()
+                    )
+                    setStroke(if (pressed) dp(3) else dp(2), if (pressed) Color.WHITE else Color.BLACK)
+                    cornerRadius = 0f
+                }
+                setTextColor(if (pressed) Color.BLACK else Color.WHITE)
+            }
+            look(false)
+            setOnTouchListener { v, e ->
+                when (e.actionMasked) {
+                    android.view.MotionEvent.ACTION_DOWN -> look(true)
+                    android.view.MotionEvent.ACTION_UP -> v.postDelayed({ look(false) }, 250)
+                    android.view.MotionEvent.ACTION_CANCEL -> look(false)
+                }
+                false
+            }
+        }
+        val closeButton = styledButton("Close")
+        val playButton = styledButton("Play now")
+        root.addView(android.view.View(this), LinearLayout.LayoutParams(1, 0, 1f))
+        root.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.END
+            setPadding(0, dp(16), 0, 0)
+            addView(closeButton)
+            addView(playButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(10) })
+        })
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bgColor())
+            isFillViewport = true
+            addView(root)
+        }
+        dialog.setContentView(scroll)
+        dialog.setOnDismissListener {
+            running.set(false)
+            if (streamDialog === dialog) streamDialog = null
+        }
+
+        fun launchPlayer(auto: Boolean = false) {
+            launched = true
+            ringLabel.text = "Playing in your player"
+            ringSub.text = "Come back here to watch the download"
+            playButton.text = "Play again"
+            openStreamPlayer(torrentIndex, fileIdx, fileName, isVideo, showNote = !auto)
+        }
+
+        // A short pause so the pressed look is seen before the action runs.
+        closeButton.setOnClickListener { closeButton.postDelayed({ dialog.dismiss() }, 180) }
+        playButton.setOnClickListener { playButton.postDelayed({ launchPlayer() }, 180) }
+
+        fun speedLabel(bytesPerSec: Long): String {
+            return if (bytesPerSec >= 1024L * 1024L) {
+                String.format(java.util.Locale.US, "%.1f MB/s", bytesPerSec / 1048576.0)
+            } else {
+                String.format(java.util.Locale.US, "%.1f KB/s", bytesPerSec / 1024.0)
+            }
+        }
+
+        // The head of the file that must be there before playback starts:
+        // 2% of the file, between 6 MB and 24 MB (never more than the file).
+        fun headFor(size: Long): Long {
+            val head = maxOf(6L * 1024 * 1024, minOf(24L * 1024 * 1024, size / 50))
+            return minOf(size, head)
+        }
+
+        streamDialog?.dismiss()
+        streamDialog = dialog
+        dialog.show()
+
+        Thread {
+            // Makes the file sequential and asks for the index at its end now,
+            // since the player (which would normally do this) opens later.
+            try {
+                TorrentNative.streamPrepare(torrentIndex, fileIdx)
+            } catch (_: Throwable) {
+            }
+
+            while (running.get()) {
+                var line = ""
+                try {
+                    line = TorrentNative.streamStatus(torrentIndex, fileIdx, 6L * 1024 * 1024)
+                    val first = line.split("|")
+                    if (first.getOrNull(0) == "OK") {
+                        val size = first.getOrNull(1)?.toLongOrNull() ?: 0L
+                        val want = headFor(size)
+                        if (want != 6L * 1024 * 1024) {
+                            line = TorrentNative.streamStatus(torrentIndex, fileIdx, want)
+                        }
+                    }
+                } catch (_: Throwable) {
+                    line = "ERR|native error"
+                }
+
+                var states = ""
+                try {
+                    val raw = TorrentNative.getTorrentPieceStates(torrentIndex)
+                    val nl = raw.indexOf('\n')
+                    if (raw.startsWith("OK") && nl >= 0) states = raw.substring(nl + 1).trim()
+                } catch (_: Throwable) {
+                }
+
+                val parts = line.split("|")
+                runOnUiThread {
+                    if (!running.get()) return@runOnUiThread
+
+                    if (parts.getOrNull(0) != "OK" || parts.size < 13) {
+                        statusText.text = "Status: " + (parts.getOrNull(1) ?: "Waiting")
+                        return@runOnUiThread
+                    }
+
+                    val size = parts[1].toLongOrNull() ?: 0L
+                    val firstP = parts[2].toIntOrNull() ?: 0
+                    val lastP = parts[3].toIntOrNull() ?: 0
+                    val have = (parts[5].toIntOrNull() ?: 0) + (parts[7].toIntOrNull() ?: 0)
+                    val total = (parts[6].toIntOrNull() ?: 0) + (parts[8].toIntOrNull() ?: 0)
+                    val done = parts[9].toLongOrNull() ?: 0L
+                    val rate = parts[10].toLongOrNull() ?: 0L
+                    val peers = parts[11]
+                    val status = parts[12]
+
+                    val pct = if (total > 0) minOf(100, have * 100 / total) else 0
+                    ring.setPercent(pct)
+                    if (!launched) {
+                        ringLabel.text = (if (isVideo) "Buffering the start of the video" else "Buffering the start of the audio") +
+                                " ($pct%)"
+                    }
+
+                    val filePct = if (size > 0) minOf(100L, done * 100 / size) else 0L
+                    progressText.text = "Download progress: $filePct%"
+                    speedText.text = speedLabel(rate)
+                    completedText.text = "Completed: " + formatSize(done) + " / " + formatSize(size)
+                    peersText.text = "Active peers: $peers"
+                    piecesText.text = "Pieces: $firstP...$lastP."
+                    statusText.text = "Status: $status"
+
+                    if (states.isNotEmpty()) {
+                        val from = firstP.coerceIn(0, states.length)
+                        val to = (lastP + 1).coerceIn(from, states.length)
+                        pieceMap.setStates(states.substring(from, to))
+                    }
+
+                    if (!launched && total > 0 && have >= total) launchPlayer(true)
+                }
+
+                try {
+                    Thread.sleep(1000)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true }.start()
     }
 
     // Used by the .torrent file-selection screen: the torrent is only being
@@ -16620,6 +17509,110 @@ private class DeepBlueRipple(
 // ('2' have, '1' downloading now, '0' missing, 'x' skipped). Each pixel
 // column covers a range of pieces: all there = blue, any downloading =
 // green, some there = a lighter blue in proportion, none = dark track.
+// Round buffering indicator for the Streaming screen: a ring that fills as
+// the start of the file arrives, with the percentage in the middle.
+private class StreamBufferRingView(
+    context: android.content.Context,
+    private val trackColor: Int,
+    private val arcColor: Int
+) : android.view.View(context) {
+
+    private var percent = 0
+    private val d = resources.displayMetrics.density
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private val rect = android.graphics.RectF()
+
+    fun setPercent(p: Int) {
+        val clamped = p.coerceIn(0, 100)
+        if (clamped != percent) {
+            percent = clamped
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val stroke = 10f * d
+        val size = minOf(width, height).toFloat()
+        val left = (width - size) / 2f + stroke / 2f
+        val top = (height - size) / 2f + stroke / 2f
+        rect.set(left, top, left + size - stroke, top + size - stroke)
+
+        paint.style = android.graphics.Paint.Style.STROKE
+        paint.strokeWidth = stroke
+        paint.color = trackColor
+        canvas.drawArc(rect, 0f, 360f, false, paint)
+
+        paint.color = arcColor
+        canvas.drawArc(rect, -90f, 360f * percent / 100f, false, paint)
+
+        paint.style = android.graphics.Paint.Style.FILL
+        paint.color = Color.WHITE
+        paint.textSize = 26f * d
+        paint.isFakeBoldText = true
+        paint.textAlign = android.graphics.Paint.Align.CENTER
+        val y = height / 2f - (paint.ascent() + paint.descent()) / 2f
+        canvas.drawText("$percent%", width / 2f, y, paint)
+    }
+}
+
+// Piece map for the Streaming screen: grey = missing, green = downloaded,
+// yellow = downloading now. One character per piece (2 = have,
+// 1 = downloading, anything else = missing).
+private class StreamPieceMapView(context: android.content.Context) : android.view.View(context) {
+
+    private var states = ""
+    private val paint = android.graphics.Paint()
+    private val missing = Color.rgb(201, 204, 209)
+    private val haveColor = Color.rgb(46, 158, 46)
+    private val downloading = Color.rgb(255, 235, 59)
+
+    fun setStates(newStates: String) {
+        if (newStates != states) {
+            states = newStates
+            invalidate()
+        }
+    }
+
+    override fun onDraw(canvas: android.graphics.Canvas) {
+        val w = width
+        val h = height.toFloat()
+
+        paint.color = missing
+        canvas.drawRect(0f, 0f, w.toFloat(), h, paint)
+
+        val n = states.length
+        if (n == 0 || w <= 0) return
+
+        for (x in 0 until w) {
+            val from = (x.toLong() * n / w).toInt()
+            var to = ((x + 1).toLong() * n / w).toInt()
+            if (to <= from) to = from + 1
+            if (to > n) to = n
+
+            var have = 0
+            var dl = 0
+            for (i in from until to) {
+                when (states[i]) {
+                    '2' -> have++
+                    '1' -> dl++
+                }
+            }
+
+            if (dl > 0) {
+                paint.color = downloading
+            } else if (have > 0) {
+                val share = have.toFloat() / (to - from)
+                paint.color = androidx.core.graphics.ColorUtils.blendARGB(
+                    missing, haveColor, maxOf(0.35f, share)
+                )
+            } else {
+                continue
+            }
+            canvas.drawRect(x.toFloat(), 0f, x + 1f, h, paint)
+        }
+    }
+}
+
 class PieceBarView(context: android.content.Context) : android.view.View(context) {
 
     private var states: String = ""

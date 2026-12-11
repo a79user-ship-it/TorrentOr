@@ -1116,8 +1116,25 @@ static std::string buildTimeLines(const lt::torrent_status& st, bool withLastSee
     // Raw epoch seconds (0 = never); the Kotlin side turns it into the
     // device's local date/time, because native localtime is unreliable here.
     if (withLastSeen) {
+        long long lastSeen = static_cast<long long>(st.last_seen_complete);
+
+        // libtorrent only fills this in from peers that are seeds. When we
+        // hold the whole torrent ourselves we have seen a complete copy, so
+        // show a FIXED time (when it finished, or when it was added if it
+        // was already complete), never the current time, which would tick.
+        const bool haveAll = st.is_seeding || st.state == lt::torrent_status::seeding;
+        if (lastSeen <= 0 && haveAll) {
+            if (completed > 0) {
+                lastSeen = completed;
+            } else if (added > 0) {
+                lastSeen = added;
+            } else {
+                lastSeen = now;
+            }
+        }
+
         out += "\nLast Seen Complete: @";
-        out += std::to_string(static_cast<long long>(st.last_seen_complete));
+        out += std::to_string(lastSeen);
     }
 
     return out;
@@ -4008,6 +4025,126 @@ Java_com_example_torrentor_TorrentNative_streamPrepare(
     }
 }
 
+// streamStatus: live numbers for the in-app Streaming screen. Counts how
+// many of the first headBytes of the file (plus the last ~8 MB, where
+// MP4/MKV keep their index) are already on disk, and returns speed, peers
+// and status. Read only; it does not change any priorities.
+// "OK|fileSize|firstPiece|lastPiece|pieceLength|headHave|headTotal|tailHave|
+//  tailTotal|fileDone|downRate|peers|status"
+extern "C"
+JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_streamStatus(
+        JNIEnv* env,
+        jobject,
+        jint index,
+        jint fileIndex,
+        jlong headBytes) {
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    try {
+        int i = index - 1;
+        if (i < 0 || i >= static_cast<int>(g_handles.size())) {
+            return env->NewStringUTF("ERR|torrent not found");
+        }
+
+        auto handle = g_handles[i];
+        if (!handle.is_valid()) {
+            return env->NewStringUTF("ERR|torrent not found");
+        }
+
+        auto info = handle.torrent_file();
+        if (!info || fileIndex < 0 || fileIndex >= info->num_files()) {
+            return env->NewStringUTF("ERR|metadata not ready");
+        }
+
+        std::int64_t fsize = info->files().file_size(lt::file_index_t(fileIndex));
+        if (fsize <= 0) {
+            return env->NewStringUTF("ERR|empty file");
+        }
+
+        std::int64_t plen = info->piece_length();
+        if (plen < 1) plen = 1;
+
+        if (headBytes < 1) headBytes = 1;
+        if (headBytes > fsize) headBytes = fsize;
+
+        int firstP = static_cast<int>(
+                info->map_file(lt::file_index_t(fileIndex), 0, 1).piece);
+        int lastP = static_cast<int>(
+                info->map_file(lt::file_index_t(fileIndex), fsize - 1, 1).piece);
+        int headLast = static_cast<int>(
+                info->map_file(lt::file_index_t(fileIndex), headBytes - 1, 1).piece);
+
+        // Same tail size as streamPrepare: about 8 MB, 2 to 32 pieces.
+        int tailPieces = static_cast<int>((8LL * 1024 * 1024 + plen - 1) / plen);
+        if (tailPieces < 2) tailPieces = 2;
+        if (tailPieces > 32) tailPieces = 32;
+        int tailFirst = lastP - tailPieces + 1;
+        if (tailFirst <= headLast) tailFirst = headLast + 1;
+
+        int headHave = 0;
+        int headTotal = headLast - firstP + 1;
+        for (int p = firstP; p <= headLast; ++p) {
+            if (handle.have_piece(lt::piece_index_t(p))) headHave++;
+        }
+
+        int tailHave = 0;
+        int tailTotal = 0;
+        if (tailFirst <= lastP) {
+            tailTotal = lastP - tailFirst + 1;
+            for (int p = tailFirst; p <= lastP; ++p) {
+                if (handle.have_piece(lt::piece_index_t(p))) tailHave++;
+            }
+        }
+
+        std::int64_t fileDone = 0;
+        try {
+            std::vector<std::int64_t> prog;
+            handle.file_progress(prog);
+            if (fileIndex < static_cast<int>(prog.size())) fileDone = prog[fileIndex];
+        } catch (...) {
+            fileDone = 0;
+        }
+
+        lt::torrent_status st = handle.status();
+
+        std::string status;
+        if (static_cast<bool>(st.flags & lt::torrent_flags::paused)) {
+            status = "Paused";
+        } else {
+            switch (st.state) {
+                case lt::torrent_status::checking_files:
+                case lt::torrent_status::checking_resume_data:
+                    status = "Checking files";
+                    break;
+                case lt::torrent_status::downloading_metadata:
+                    status = "Getting metadata";
+                    break;
+                case lt::torrent_status::finished:
+                case lt::torrent_status::seeding:
+                    status = "Complete";
+                    break;
+                default:
+                    status = "Downloading";
+                    break;
+            }
+        }
+
+        std::string out = "OK|" + std::to_string(fsize) + "|" +
+                std::to_string(firstP) + "|" + std::to_string(lastP) + "|" +
+                std::to_string(plen) + "|" +
+                std::to_string(headHave) + "|" + std::to_string(headTotal) + "|" +
+                std::to_string(tailHave) + "|" + std::to_string(tailTotal) + "|" +
+                std::to_string(fileDone) + "|" +
+                std::to_string(static_cast<long long>(st.download_payload_rate)) + "|" +
+                std::to_string(st.num_peers) + "|" + status;
+        return env->NewStringUTF(out.c_str());
+    } catch (...) {
+        return env->NewStringUTF("ERR|native error");
+    }
+}
+
 // streamWait: makes sure the pieces covering [offset, offset+length) of the
 // file (plus a small read-ahead) are urgent, then waits until the pieces
 // for the requested range are on disk or timeoutMs passes.
@@ -6486,4 +6623,53 @@ Java_com_example_torrentor_EngineExtras_getEncryptionMode(
 
     std::lock_guard<std::mutex> lock(g_mutex);
     return static_cast<jint>(g_encryptionMode);
+}
+
+
+// Library: rename one file of a torrent THROUGH the engine, so the torrent
+// keeps seeing the file under its new name (a plain file rename would make
+// it look missing). newPath is relative to the save folder, exactly like the
+// paths from getTorrentFilesByIndex. The rename itself runs on the engine's
+// disk thread a moment later.
+extern "C"
+JNIEXPORT jboolean JNICALL
+Java_com_example_torrentor_TorrentNative_renameTorrentFile(
+        JNIEnv* env,
+        jobject,
+        jint index,
+        jint fileIndex,
+        jstring newPath) {
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    int i = index - 1;
+
+    if (i < 0 || i >= static_cast<int>(g_handles.size())) {
+        return JNI_FALSE;
+    }
+
+    auto handle = g_handles[i];
+
+    if (!handle.is_valid()) {
+        return JNI_FALSE;
+    }
+
+    auto info = handle.torrent_file();
+
+    if (!info) {
+        return JNI_FALSE;
+    }
+
+    if (fileIndex < 0 || fileIndex >= info->files().num_files()) {
+        return JNI_FALSE;
+    }
+
+    std::string target = toString(env, newPath);
+
+    if (target.empty()) {
+        return JNI_FALSE;
+    }
+
+    handle.rename_file(lt::file_index_t(fileIndex), target);
+    return JNI_TRUE;
 }

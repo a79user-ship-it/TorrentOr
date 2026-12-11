@@ -56,7 +56,8 @@ object StreamServer {
             val segs = (parts.getOrNull(1) ?: "").split("/")
             // ["", "s", token, torrentIdx, fileIdx, name]
             val output = sock.getOutputStream()
-            if (parts.getOrNull(0) != "GET" || segs.size < 5 || segs[1] != "s" || segs[2] != token) {
+            val method = parts.getOrNull(0)
+            if ((method != "GET" && method != "HEAD") || segs.size < 5 || segs[1] != "s" || segs[2] != token) {
                 output.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
                 output.flush()
                 return
@@ -70,7 +71,7 @@ object StreamServer {
             }
             sock.soTimeout = 0
             val asText = segs.getOrNull(5)?.startsWith("astext-") == true
-            StreamSupport.serve(t, f, range, output, asText)
+            StreamSupport.serve(t, f, range, output, asText, method == "HEAD")
         } catch (e: Exception) {
         } finally {
             try { sock.close() } catch (_: Exception) {}
