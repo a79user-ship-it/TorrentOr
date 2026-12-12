@@ -131,11 +131,11 @@ object TabIcons {
         ),
         "updatearrow" to listOf(
             // Down arrow with a small progress bar underneath (Check for updates).
-            s("M12 2.5v11", "#4FD1C5", 2.8f),
-            s("M7 9l5 5 5-5", "#4FD1C5", 2.8f),
+            s("M12 2.5v11", "#43A047", 2.8f),
+            s("M7 9l5 5 5-5", "#43A047", 2.8f),
             s("M5 20.2h14", "#ECEFF1", 4f),
             s("M5 20.2h14", "#0A2558", 2.4f),
-            s("M5 20.2h8.6", "#4FD1C5", 2.4f)
+            s("M5 20.2h8.6", "#43A047", 2.4f)
         ),
         "warning" to listOf(
             // Amber warning triangle with an exclamation mark.

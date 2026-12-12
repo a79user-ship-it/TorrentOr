@@ -511,7 +511,7 @@ object UpdateChecker {
                 android.graphics.Color.parseColor("#8BC34A")
             t.contains("fix") || t.contains("bug") -> android.graphics.Color.parseColor("#FFC107")
             t.contains("improv") || t.contains("change") || t.contains("update") || t.contains("enhanc") ->
-                android.graphics.Color.parseColor("#4FD1C5")
+                android.graphics.Color.parseColor("#2F7FD6")
             else -> android.graphics.Color.parseColor("#B794F6")
         }
     }
@@ -698,7 +698,13 @@ object UpdateChecker {
                 android.view.View(activity).apply {
                     background = android.graphics.drawable.GradientDrawable().apply {
                         shape = android.graphics.drawable.GradientDrawable.OVAL
-                        setColor(col)
+                        // "Anything else" sections get a black dot with a white edge.
+                        if (col == android.graphics.Color.parseColor("#B794F6")) {
+                            setColor(android.graphics.Color.BLACK)
+                            setStroke(px(activity, 2), android.graphics.Color.WHITE)
+                        } else {
+                            setColor(col)
+                        }
                     }
                 },
                 android.widget.LinearLayout.LayoutParams(px(activity, 14), px(activity, 14)).apply {
@@ -719,7 +725,8 @@ object UpdateChecker {
                 }
                 row.addView(android.widget.TextView(activity).apply {
                     text = "✓"
-                    setTextColor(col)
+                    // Ticks use the app's green theme colour; the dot keeps the section colour.
+                    setTextColor(android.graphics.Color.parseColor("#2E7D32"))
                     textSize = 15f
                     typeface = android.graphics.Typeface.DEFAULT_BOLD
                     setPadding(0, 0, px(activity, 10), 0)

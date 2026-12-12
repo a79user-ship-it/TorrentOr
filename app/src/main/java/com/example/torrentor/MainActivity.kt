@@ -3240,6 +3240,15 @@ class MainActivity : AppCompatActivity() {
                             setMargins(-dp(8), 0, -dp(8), 0)
                         }
                     })
+                } else if (fileTypeIcon(item.name) == "📄") {
+                    // Text / document files: same page emoji as the file list in the Torrent card.
+                    row.addView(TextView(this@MainActivity).apply {
+                        text = fileTypeIcon(item.name)
+                        textSize = 28f
+                        includeFontPadding = false
+                        gravity = android.view.Gravity.CENTER
+                        layoutParams = LinearLayout.LayoutParams(dp(36), dp(40))
+                    })
                 } else {
                     row.addView(ImageView(this@MainActivity).apply {
                         setImageDrawable(
