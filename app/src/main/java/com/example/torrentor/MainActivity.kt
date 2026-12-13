@@ -204,7 +204,11 @@ class MainActivity : AppCompatActivity() {
     private var currentDetailsPieceBar: PieceBarView? = null
     private var currentDetailsAvailBar: AvailabilityBarView? = null
     private var currentDetailsAvailLabel: TextView? = null
+    private var currentDetailsProgressLabel: TextView? = null
     private var currentDetailsFileListLayout: LinearLayout? = null
+    // Pinned Select All / Select None / Apply bar of the Files tab (bottom of the screen).
+    private var currentDetailsFilesBar: LinearLayout? = null
+    private var currentDetailsFilesTopBar: LinearLayout? = null
 
     // Files tab state. The tick boxes the user has changed but not applied yet
     // live here so the 3-second refresh can never wipe them.
@@ -435,9 +439,9 @@ class MainActivity : AppCompatActivity() {
             // Lighter blue while the finger is down, so every press is
             // visibly acknowledged (Pause, Resume, Force Recheck...).
             val pressed = android.graphics.drawable.GradientDrawable().apply {
-                setColor(pressedFillColor())
+                setColor(Color.parseColor("#4FC3F7"))
                 cornerRadius = 8f * density
-                setStroke(strokeWidth, pressedOutlineColor())
+                setStroke((2f * density).toInt().coerceAtLeast(1), Color.WHITE)
             }
 
             val states = android.graphics.drawable.StateListDrawable().apply {
@@ -450,6 +454,9 @@ class MainActivity : AppCompatActivity() {
             if (whiteText && button.tag != "keep_text_color") {
                 button.setTextColor(Color.WHITE)
             }
+
+            // Dark text on the bright pressed fill, whatever the normal colour.
+            button.setTextColor(pressDarkText(button.currentTextColor))
 
             button.background = DeepBlueRipple(
                 android.content.res.ColorStateList.valueOf(Color.parseColor("#664FD1C5")),
@@ -668,7 +675,7 @@ class MainActivity : AppCompatActivity() {
             dialog.listView.postDelayed({
                 dialog.dismiss()
                 onPick(which)
-            }, 180L)
+            }, 60L)
         }
         // A thin black line between the options, edge to edge.
         dialog.listView.divider = android.graphics.drawable.ColorDrawable(Color.BLACK)
@@ -2547,7 +2554,14 @@ class MainActivity : AppCompatActivity() {
                     v.text = sp
                 }
             })
-            addView(barItem("\u25B6") { resumeSelected.performClick() })
+            // A clear gap between the play icon and the three dots.
+            addView(
+                barItem("\u25B6") { resumeSelected.performClick() },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = (18 * resources.displayMetrics.density).toInt() }
+            )
 
             val menuAnchor = barItem("\u22EE") {}
             // Shift the three dots a little to the LEFT of the original spot:
@@ -2732,7 +2746,19 @@ class MainActivity : AppCompatActivity() {
                 textSize = 28f
                 setTextColor(Color.WHITE)
                 gravity = android.view.Gravity.CENTER
-                setPadding(28, 8, 28, 8)
+                // Bigger touch / lit area around the dots.
+                setPadding(44, 22, 34, 22)
+                // Strong colour change while pressed.
+                background = android.graphics.drawable.StateListDrawable().apply {
+                    addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(Color.parseColor("#4FC3F7"))
+                            cornerRadius = 40f * resources.displayMetrics.density
+                        }
+                    )
+                    addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                }
                 setOnClickListener { showMainOverflowMenu(this) }
             }
             addView(menuDots)
@@ -3081,9 +3107,9 @@ class MainActivity : AppCompatActivity() {
             // Strong press colour: bright sky blue fill with dark text, so the
             // press is unmistakable on the Library buttons.
             val pressedLook = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.parseColor("#81C7FF"))
+                setColor(Color.parseColor("#4FC3F7"))
                 cornerRadius = 8f * density
-                setStroke(stroke, Color.BLACK)
+                setStroke(maxOf(3, dp(3)), Color.WHITE)
             }
             b.background = android.graphics.drawable.StateListDrawable().apply {
                 addState(intArrayOf(android.R.attr.state_pressed), pressedLook)
@@ -3096,7 +3122,7 @@ class MainActivity : AppCompatActivity() {
                         intArrayOf(android.R.attr.state_pressed),
                         intArrayOf()
                     ),
-                    intArrayOf(Color.parseColor("#0B2557"), normalText.defaultColor)
+                    intArrayOf(Color.parseColor("#00152E"), normalText.defaultColor)
                 )
             )
         }
@@ -10593,6 +10619,7 @@ class MainActivity : AppCompatActivity() {
                 text = "Progress"
                 setTextColor(Color.rgb(157, 183, 232))
                 textSize = 13f
+                currentDetailsProgressLabel = this
             })
             addView(
                 pieceBar,
@@ -10605,7 +10632,8 @@ class MainActivity : AppCompatActivity() {
                 barLegend(
                     Color.rgb(46, 168, 255) to "Have",
                     Color.rgb(0, 255, 106) to "Downloading",
-                    Color.rgb(36, 43, 51) to "Missing"
+                    Color.rgb(84, 96, 112) to "Missing",
+                    Color.rgb(142, 90, 107) to "Skipped"
                 )
             )
             // Availability bar (qBittorrent's grey-to-blue gradient): how
@@ -10621,7 +10649,7 @@ class MainActivity : AppCompatActivity() {
             addView(
                 barLegend(
                     Color.rgb(0xFF, 0x00, 0x30) to "No peers",
-                    Color.rgb(0xD5, 0x00, 0xFF) to "Some peers",
+                    Color.rgb(0x5C, 0x3B, 0xFF) to "Some peers",
                     Color.rgb(0x00, 0xE1, 0xFF) to "Most peers"
                 )
             )
@@ -10647,6 +10675,25 @@ class MainActivity : AppCompatActivity() {
 
         currentDetailsFileListLayout = fileListLayout
 
+        // Pinned bars: Select All / Select None / Apply File Selection stay on
+        // screen (top and bottom) while a long file list scrolls (Files tab only).
+        val filesBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = android.view.View.GONE
+            setBackgroundColor(bgColor())
+            elevation = 12f
+            setPadding(8, 8, 8, 8)
+        }
+        currentDetailsFilesBar = filesBar
+        val filesTopBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = android.view.View.GONE
+            setBackgroundColor(bgColor())
+            elevation = 12f
+            setPadding(8, 8, 8, 8)
+        }
+        currentDetailsFilesTopBar = filesTopBar
+
         filesBuiltForIndex = -1
         filesPendingSelection = null
         filesProgressViews.clear()
@@ -10654,6 +10701,10 @@ class MainActivity : AppCompatActivity() {
         filesPrevProgressSnapshot.clear()
 
         fun clearContent() {
+            filesBar.removeAllViews()
+            filesBar.visibility = android.view.View.GONE
+            filesTopBar.removeAllViews()
+            filesTopBar.visibility = android.view.View.GONE
             actionsLayout.removeAllViews()
             fileListLayout.removeAllViews()
             contentText.text = ""
@@ -11512,20 +11563,91 @@ class MainActivity : AppCompatActivity() {
             setPadding(8, 32, 8, 32)
             elevation = 12f
 
-            addView(TextView(this@MainActivity).apply {
-                text = "\u2190"
-                textSize = 30f
-                setTextColor(Color.WHITE)
-                setPadding(28, 12, 28, 12)
+            // The arrow is drawn (not the text glyph) so it sits exactly in
+            // the vertical centre of the bar.
+            addView(android.widget.ImageView(this@MainActivity).apply {
+                setImageDrawable(BarIconDrawable("back"))
                 applyBarPressFlash(this)
                 setOnClickListener { showMainScreen() }
-            })
+            }, LinearLayout.LayoutParams(
+                (48 * resources.displayMetrics.density).toInt(),
+                (48 * resources.displayMetrics.density).toInt()
+            ))
 
             addView(TextView(this@MainActivity).apply {
-                text = "Torrent details"
+                text = "Torrent Details"
                 textSize = 24f
                 setTextColor(Color.WHITE)
-                setPadding(12, 0, 0, 0)
+                setPadding(15, 0, 0, 0)
+            })
+
+            // Pause / Resume and Delete stay in reach at the top right, so
+            // they no longer need a scroll down to the Actions list.
+            addView(android.view.View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+
+            val dens = resources.displayMetrics.density
+            fun barIconView(icon: BarIconDrawable): android.widget.ImageView {
+                return android.widget.ImageView(this@MainActivity).apply {
+                    setImageDrawable(icon)
+                    val pad = (10 * dens).toInt()
+                    setPadding(pad, pad, pad, pad)
+                    val ring = android.graphics.drawable.GradientDrawable().apply {
+                        shape = android.graphics.drawable.GradientDrawable.OVAL
+                        setColor(Color.parseColor("#4FC3F7"))
+                        setStroke((2 * dens).toInt().coerceAtLeast(1), Color.WHITE)
+                    }
+                    background = android.graphics.drawable.StateListDrawable().apply {
+                        addState(intArrayOf(android.R.attr.state_pressed), ring)
+                        addState(intArrayOf(android.R.attr.state_activated), ring)
+                        addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+                    }
+                }
+            }
+
+            val pauseIcon = BarIconDrawable(
+                if (getTorrentStatusLine(torrentIndex).lowercase().contains("paused")) "play" else "pause"
+            )
+            val pauseBarBtn = barIconView(pauseIcon)
+            litClick(pauseBarBtn, 30L) {
+                if (pauseIcon.kind == "play") {
+                    resumeButton.performClick()
+                    pauseIcon.kind = "pause"
+                } else {
+                    pauseButton.performClick()
+                    pauseIcon.kind = "play"
+                }
+                pauseIcon.invalidateSelf()
+            }
+            val deleteBarBtn = barIconView(BarIconDrawable("trash"))
+            litClick(deleteBarBtn, 30L) { deleteButton.performClick() }
+
+            // Medium spacing: well away from the screen edge, and a clear gap
+            // between the two, so each is easy to hit.
+            val iconSize = (48 * dens).toInt()
+            addView(pauseBarBtn, LinearLayout.LayoutParams(iconSize, iconSize))
+            addView(deleteBarBtn, LinearLayout.LayoutParams(iconSize, iconSize).apply {
+                marginStart = (4 * dens).toInt()
+                marginEnd = (37 * dens).toInt()
+            })
+
+            // Keeps Pause / Resume in step with the torrent while this screen
+            // is open (also after it is changed from the notification).
+            val keepInStep = object : Runnable {
+                override fun run() {
+                    if (!pauseBarBtn.isAttachedToWindow) return
+                    val kind = if (getTorrentStatusLine(torrentIndex).lowercase().contains("paused")) "play" else "pause"
+                    if (pauseIcon.kind != kind) {
+                        pauseIcon.kind = kind
+                        pauseIcon.invalidateSelf()
+                    }
+                    pauseBarBtn.postDelayed(this, 1500L)
+                }
+            }
+            pauseBarBtn.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: android.view.View) {
+                    v.postDelayed(keepInStep, 1500L)
+                }
+                override fun onViewDetachedFromWindow(v: android.view.View) {}
             })
         }
 
@@ -11535,11 +11657,25 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(bgColor())
             addView(topBar)
             addView(
+                filesTopBar,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+            addView(
                 outerScroll,
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
                     0,
                     1f
+                )
+            )
+            addView(
+                filesBar,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
                 )
             )
         }
@@ -11802,7 +11938,8 @@ class MainActivity : AppCompatActivity() {
     private fun barLegend(vararg items: Pair<Int, String>): TextView {
         val sb = android.text.SpannableStringBuilder()
         for ((i, item) in items.withIndex()) {
-            if (i > 0) sb.append("      ")
+            // "Skipped" sits on its own line below the others.
+            if (i > 0) sb.append(if (item.second == "Skipped") "\n" else "      ")
             val start = sb.length
             sb.append("\u25A0")
             sb.setSpan(
@@ -11831,6 +11968,8 @@ class MainActivity : AppCompatActivity() {
             val box = currentDetailsPieceBox
             val bar = currentDetailsPieceBar
             if (box != null && bar != null) {
+                // "Progress: 100%" / "Progress: 50.25%" above the bar.
+                bar.setLabel(pctLabel(extractPercentExact(getTorrentStatusLine(torrentIndex))))
                 if (st.startsWith("OK|")) {
                     bar.setStates(st.substring(st.indexOf('\n') + 1))
                     box.visibility = android.view.View.VISIBLE
@@ -11840,14 +11979,20 @@ class MainActivity : AppCompatActivity() {
                         )
                         // The separate copies figure (e.g. 31.027) next to the label.
                         val copies = TorrentNative.getTorrentAvailability(torrentIndex)
-                        currentDetailsAvailLabel?.text = "Availability: " + copies
+                        val copiesText = copies.toString()
+                        val copiesNum = copiesText.trim().split(" ")[0].toDoubleOrNull()
+                        val one = copiesNum != null && Math.abs(copiesNum - 1.0) < 0.005
+                        currentDetailsAvailBar?.setLabel(
+                            (copiesNum?.let { copiesText.trim().split(" ")[0] } ?: copiesText) +
+                                if (one) " copy" else " copies"
+                        )
                     } catch (_: Throwable) {
                     }
                 } else if (st.startsWith("Metadata")) {
                     // Magnet with no peers yet: show empty bars.
                     bar.setStates("")
                     currentDetailsAvailBar?.setAvailability("")
-                    currentDetailsAvailLabel?.text = "Availability: 0"
+                    currentDetailsAvailBar?.setLabel("0 copies")
                     box.visibility = android.view.View.VISIBLE
                 } else {
                     box.visibility = android.view.View.GONE
@@ -11976,22 +12121,54 @@ class MainActivity : AppCompatActivity() {
         val peers = extractFieldByWord(statusLine, "Peers")
         val eta = extractEta(statusLine)
 
+        // Downloaded / Uploaded / Ratio / Connections come from the same native
+        // statistics the Statistics tab uses; the limits from the torrent's own
+        // speed limits ("upload|download" in bytes per second, 0 = unlimited).
+        val statsForGeneral = try {
+            TorrentNative.getTorrentStatistics(torrentIndex)
+        } catch (e: Throwable) {
+            ""
+        }
+        fun statValue(label: String): String =
+            statsForGeneral.lines().firstOrNull { it.startsWith("$label: ") }
+                ?.removePrefix("$label: ")?.trim()?.ifBlank { null } ?: "--"
+        val limitParts = try {
+            TorrentNative.getTorrentSpeedLimits(hash).split("|")
+        } catch (e: Throwable) {
+            emptyList()
+        }
+        fun limitText(raw: String?): String {
+            val v = raw?.toLongOrNull() ?: return "--"
+            return if (v <= 0L) "unlimited" else "${v / 1024} KB/s"
+        }
+        val uploadLimitText = limitText(limitParts.getOrNull(0))
+        val downloadLimitText = limitText(limitParts.getOrNull(1))
+
         val text = StringBuilder()
 
         text.append("General\n\n")
         text.append("Name:\n").append(name).append("\n\n")
-        text.append("Created with: ").append(creator).append("\n")
-        text.append("Created on: ").append(createdDate).append("\n\n")
+
+        text.append("Transfer\n")
         text.append("Status: ").append(state).append("\n")
         if (state.startsWith("Missing files")) {
             text.append("Files were deleted or moved. Try Force Recheck, or remove the torrent and add it again.\n")
         }
         text.append("Progress: ").append(progress).append("\n")
-        text.append("Download: ").append(download).append("\n")
-        text.append("Upload: ").append(upload).append("\n")
+        text.append("Download Speed: ").append(download).append("\n")
+        text.append("Upload Speed: ").append(upload).append("\n")
+        text.append("Downloaded: ").append(statValue("Downloaded")).append("\n")
+        text.append("Uploaded: ").append(statValue("Uploaded")).append("\n")
+        text.append("Share ratio: ").append(statValue("Ratio")).append("\n")
+        text.append("Download limit: ").append(downloadLimitText).append("\n")
+        text.append("Upload limit: ").append(uploadLimitText).append("\n")
+        text.append("Connections: ").append(statValue("Connections")).append("\n")
         text.append("Seeds: ").append(seeds).append("\n")
         text.append("Peers: ").append(peers).append("\n")
         text.append("ETA: ").append(eta).append("\n")
+        text.append("Availability: ").append(availability).append("\n\n")
+
+        text.append("Time\n")
         text.append("Added: ").append(addedDate).append("\n")
         text.append("Completed: ").append(completedDate).append("\n")
 
@@ -12005,9 +12182,11 @@ class MainActivity : AppCompatActivity() {
             text.append(timeLines).append("\n")
         }
 
+        text.append("\nInformation\n")
+        text.append("Created with: ").append(creator).append("\n")
+        text.append("Created on: ").append(createdDate).append("\n")
         text.append(trackerHost).append("\n")
         text.append("Total size: ").append(totalSize).append("\n")
-        text.append("Availability: ").append(availability).append("\n")
         // Bug fix: swarmHealth (getTorrentSwarmHealth) already opens with
         // its own "Swarm Health" heading, so a "Swarm:" label here just
         // duplicated it - General used to show both stacked.
@@ -12040,7 +12219,7 @@ class MainActivity : AppCompatActivity() {
         text.append("Info Hash v2: ").append(TorrentNative.infoHashV2(hash, magnet)).append("\n\n")
         text.append("Magnet:\n").append(magnet)
 
-        contentText.text = highlightTimeLines(colorSwarmHealth(text.toString()))
+        contentText.text = colorSectionHeadings(highlightTimeLines(colorSwarmHealth(text.toString())))
     }
 
     private fun getTorrentStatusLine(torrentIndex: Int): String {
@@ -12309,6 +12488,14 @@ class MainActivity : AppCompatActivity() {
             }
 
         fileListLayout.removeAllViews()
+        currentDetailsFilesBar?.apply {
+            removeAllViews()
+            visibility = android.view.View.GONE
+        }
+        currentDetailsFilesTopBar?.apply {
+            removeAllViews()
+            visibility = android.view.View.GONE
+        }
         filesProgressViews.clear()
         filesPercentLabels.clear()
         filesPrevProgressSnapshot.clear()
@@ -12360,54 +12547,59 @@ class MainActivity : AppCompatActivity() {
         val savedSelection = getSavedFileSelectionForTorrent(torrentIndex)
         val lines = fileData.split("\n").filter { it.isNotBlank() }
 
-        val selectButtonsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-        }
-
-        val selectAllButton = Button(this).apply {
-            text = "Select All"
-            TabIcons.apply(this, "selectall", 18, 6)
-            setOnClickListener {
-                selected.clear()
-                selected.addAll(allIndexes)
-
-                for (checkBox in checkBoxes) {
-                    checkBox.isChecked = true
+        // Stacked pinned bars (top and bottom of the screen): Select All and
+        // Select None side by side, Apply File Selection full width below.
+        fun fillPinnedBar(bar: LinearLayout) {
+            bar.removeAllViews()
+            val allBtn = Button(this).apply {
+                text = "Select All"
+                TabIcons.apply(this, "selectall", 18, 6)
+                setOnClickListener {
+                    selected.clear()
+                    selected.addAll(allIndexes)
+                    for (checkBox in checkBoxes) {
+                        checkBox.isChecked = true
+                    }
                 }
             }
-        }
-
-        val selectNoneButton = Button(this).apply {
-            text = "Select None"
-            TabIcons.apply(this, "selectnone", 18, 6)
-            setOnClickListener {
-                selected.clear()
-
-                for (checkBox in checkBoxes) {
-                    checkBox.isChecked = false
+            val noneBtn = Button(this).apply {
+                text = "Select None"
+                TabIcons.apply(this, "selectnone", 18, 6)
+                setOnClickListener {
+                    selected.clear()
+                    for (checkBox in checkBoxes) {
+                        checkBox.isChecked = false
+                    }
                 }
             }
-        }
-
-        val applySelectionButton = Button(this).apply {
-            text = "Apply File Selection"
-            setOnClickListener {
-                applyFilePrioritySelection(
-                    torrentIndex,
-                    selected,
-                    fileListLayout,
-                    contentText
+            val applyBtn = Button(this).apply {
+                text = "Apply File Selection"
+                TabIcons.apply(this, "check", 18, 6)
+                setOnClickListener {
+                    applyFilePrioritySelection(
+                        torrentIndex,
+                        selected,
+                        fileListLayout,
+                        contentText
+                    )
+                }
+            }
+            deepBlueButtons(true, allBtn, noneBtn, applyBtn)
+            val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            row.addView(allBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            row.addView(noneBtn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            bar.addView(row)
+            bar.addView(
+                applyBtn,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
                 )
-            }
+            )
+            bar.visibility = android.view.View.VISIBLE
         }
-
-        deepBlueButtons(true, selectAllButton, selectNoneButton, applySelectionButton)
-
-        selectButtonsRow.addView(selectAllButton)
-        selectButtonsRow.addView(selectNoneButton)
-
-        fileListLayout.addView(selectButtonsRow)
-        fileListLayout.addView(applySelectionButton)
+        currentDetailsFilesTopBar?.let { fillPinnedBar(it) }
+        currentDetailsFilesBar?.let { fillPinnedBar(it) }
 
         for (line in lines) {
             val parts = line.split("|", limit = 3)
@@ -12630,22 +12822,6 @@ class MainActivity : AppCompatActivity() {
 
             fileListLayout.addView(row)
         }
-
-        val applyBottomButton = Button(this).apply {
-            text = "Apply File Selection"
-            setOnClickListener {
-                applyFilePrioritySelection(
-                    torrentIndex,
-                    selected,
-                    fileListLayout,
-                    contentText
-                )
-            }
-        }
-
-        deepBlueButtons(true, applyBottomButton)
-
-        fileListLayout.addView(applyBottomButton)
 
         filesBuiltForIndex = torrentIndex
     }
@@ -13035,6 +13211,7 @@ class MainActivity : AppCompatActivity() {
         val dialog = android.app.AlertDialog.Builder(this)
             .setView(ScrollView(this).apply { addView(list) })
             .create()
+        dialog.window?.setWindowAnimations(0)
         dlg = dialog
         // Rounded dark dialog.
         dialog.window?.setBackgroundDrawable(
@@ -14881,7 +15058,7 @@ class MainActivity : AppCompatActivity() {
             showMainScreen()
         }
 
-        IconDialogBuilder(this)
+        val deleteDialog = IconDialogBuilder(this)
             .setTitle("Delete Torrent?")
             .setMessage("Choose how you want to delete this torrent.")
             .setNegativeButton("Cancel", null)
@@ -14891,7 +15068,10 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Delete + Files") { _, _ ->
                 deleteTorrent(true)
             }
-            .show()
+            .create()
+        // Opens at once, without the slow fade-in.
+        deleteDialog.window?.setWindowAnimations(0)
+        deleteDialog.show()
     }
 
     private fun qbProgressBar(percent: Double): FrameLayout {
@@ -15871,6 +16051,67 @@ class MainActivity : AppCompatActivity() {
                 start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
         }
+    }
+
+    // General tab section headings: Transfer (cyan), Time (purple, like the
+    // time lines under it) and Information (amber).
+    private fun colorSectionHeadings(text: CharSequence): CharSequence {
+        val out = if (text is android.text.SpannableStringBuilder) {
+            text
+        } else {
+            android.text.SpannableStringBuilder(text)
+        }
+        val plain = out.toString()
+        // All three headings share one soft periwinkle colour, with a thin
+        // line under each. (The purple time lines below are unchanged.)
+        val headingColor = "#FFC107"
+        val headings = mapOf(
+            "Transfer" to headingColor,
+            "Time" to headingColor,
+            "Information" to headingColor
+        )
+        var lineStart = 0
+        while (lineStart <= plain.length) {
+            var lineEnd = plain.indexOf('\n', lineStart)
+            if (lineEnd < 0) lineEnd = plain.length
+            val color = headings[plain.substring(lineStart, lineEnd)]
+            if (color != null && lineEnd > lineStart) {
+                out.setSpan(
+                    android.text.style.ForegroundColorSpan(Color.parseColor(color)),
+                    lineStart, lineEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                out.setSpan(
+                    android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                    lineStart, lineEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                out.setSpan(
+                    android.text.style.RelativeSizeSpan(1.2f),
+                    lineStart, lineEnd, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                // Thin line along the bottom of the heading's line: pure
+                // white, so it shows on every theme.
+                val lineColor = Color.WHITE
+                out.setSpan(
+                    object : android.text.style.LineBackgroundSpan {
+                        override fun drawBackground(
+                            canvas: android.graphics.Canvas, paint: android.graphics.Paint,
+                            left: Int, right: Int, top: Int, baseline: Int, bottom: Int,
+                            text: CharSequence, start: Int, end: Int, lineNumber: Int
+                        ) {
+                            val old = paint.color
+                            paint.color = lineColor
+                            val t = resources.displayMetrics.density.coerceAtLeast(1f)
+                            canvas.drawRect(left.toFloat(), bottom - t, right.toFloat(), bottom.toFloat(), paint)
+                            paint.color = old
+                        }
+                    },
+                    lineStart, minOf(lineEnd + 1, plain.length), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+            if (lineEnd >= plain.length) break
+            lineStart = lineEnd + 1
+        }
+        return out
     }
 
     private fun highlightTimeLines(text: CharSequence): CharSequence {
@@ -17112,6 +17353,7 @@ class MainActivity : AppCompatActivity() {
         )
         popup.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
         popup.elevation = 16f * d
+        popup.animationStyle = 0
 
         for (item in items) {
             val row = TextView(this).apply {
@@ -17268,6 +17510,33 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Keeps the strong pressed colour on screen for a moment after a quick tap
+    // (the "activated" state), then runs the action.
+    private fun litClick(v: android.view.View, delayMs: Long = 30L, action: () -> Unit) {
+        v.setOnClickListener {
+            if (v.isActivated) return@setOnClickListener
+            v.isActivated = true
+            v.postDelayed({
+                action()
+                v.isActivated = false
+            }, delayMs)
+        }
+    }
+
+    // Text colour list: dark while pressed / activated (on the bright press
+    // fill), the given colour otherwise.
+    private fun pressDarkText(normal: Int): android.content.res.ColorStateList {
+        val dark = Color.parseColor("#00152E")
+        return android.content.res.ColorStateList(
+            arrayOf(
+                intArrayOf(android.R.attr.state_pressed),
+                intArrayOf(android.R.attr.state_activated),
+                intArrayOf()
+            ),
+            intArrayOf(dark, dark, normal)
+        )
+    }
+
     private fun showMainOverflowMenu(anchor: android.view.View) {
         val d = resources.displayMetrics.density
 
@@ -17287,18 +17556,40 @@ class MainActivity : AppCompatActivity() {
             true
         )
         popup.elevation = 16f * d
+        popup.animationStyle = 0
 
         val shutdownRow = TextView(this).apply {
             text = "Shutdown"
             textSize = 22f
-            setTextColor(Color.WHITE)
+            setTextColor(pressDarkText(Color.WHITE))
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding((22 * d).toInt(), (10 * d).toInt(), (26 * d).toInt(), (10 * d).toInt())
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.rgb(13, 71, 161))
-                cornerRadius = 13f * d
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.parseColor("#4FC3F7"))
+                        setStroke((3 * d).toInt(), Color.WHITE)
+                        cornerRadius = 13f * d
+                    }
+                )
+                addState(
+                    intArrayOf(android.R.attr.state_activated),
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.parseColor("#4FC3F7"))
+                        setStroke((3 * d).toInt(), Color.WHITE)
+                        cornerRadius = 13f * d
+                    }
+                )
+                addState(
+                    intArrayOf(),
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.rgb(13, 71, 161))
+                        cornerRadius = 13f * d
+                    }
+                )
             }
-            setOnClickListener {
+            litClick(this) {
                 popup.dismiss()
                 confirmShutdown()
             }
@@ -17315,14 +17606,35 @@ class MainActivity : AppCompatActivity() {
         val updateRow = TextView(this).apply {
             text = "Check for updates"
             textSize = 22f
-            setTextColor(Color.WHITE)
+            setTextColor(pressDarkText(Color.WHITE))
             gravity = android.view.Gravity.CENTER_VERTICAL
             setPadding((22 * d).toInt(), (10 * d).toInt(), (26 * d).toInt(), (10 * d).toInt())
-            background = android.graphics.drawable.GradientDrawable().apply {
-                setColor(Color.rgb(13, 71, 161))
-                cornerRadius = 13f * d
+            background = android.graphics.drawable.StateListDrawable().apply {
+                addState(
+                    intArrayOf(android.R.attr.state_pressed),
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.parseColor("#4FC3F7"))
+                        setStroke((3 * d).toInt(), Color.WHITE)
+                        cornerRadius = 13f * d
+                    }
+                )
+                addState(
+                    intArrayOf(android.R.attr.state_activated),
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.parseColor("#4FC3F7"))
+                        setStroke((3 * d).toInt(), Color.WHITE)
+                        cornerRadius = 13f * d
+                    }
+                )
+                addState(
+                    intArrayOf(),
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.rgb(13, 71, 161))
+                        cornerRadius = 13f * d
+                    }
+                )
             }
-            setOnClickListener {
+            litClick(this) {
                 popup.dismiss()
                 UpdateChecker.check(this@MainActivity, true)
             }
@@ -17364,6 +17676,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Shut down TorrentOr?")
             .setView(content)
             .create()
+        dialog.window?.setWindowAnimations(0)
 
         fun bigButton(label: String, icon: String, fill: Int, stroke: Int, onClick: () -> Unit): TextView =
             TextView(this).apply {
@@ -17376,12 +17689,39 @@ class MainActivity : AppCompatActivity() {
                 isClickable = true
                 isFocusable = true
                 setPadding(dp(16), 0, dp(16), 0)
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(fill)
-                    setStroke(dp(2), stroke)
-                    cornerRadius = dp(14).toFloat()
+                // Strong colour change while pressed (bright red for the red
+                // button, bright blue for the blue one).
+                // Same bright press colour for every button (red ones too),
+                // with dark text on it while pressed.
+                val pressedFill = Color.parseColor("#4FC3F7")
+                setTextColor(pressDarkText(Color.WHITE))
+                background = android.graphics.drawable.StateListDrawable().apply {
+                    addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(pressedFill)
+                            setStroke(dp(3), Color.WHITE)
+                            cornerRadius = dp(14).toFloat()
+                        }
+                    )
+                    addState(
+                        intArrayOf(android.R.attr.state_activated),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(pressedFill)
+                            setStroke(dp(3), Color.WHITE)
+                            cornerRadius = dp(14).toFloat()
+                        }
+                    )
+                    addState(
+                        intArrayOf(),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(fill)
+                            setStroke(dp(2), stroke)
+                            cornerRadius = dp(14).toFloat()
+                        }
+                    )
                 }
-                setOnClickListener { onClick() }
+                litClick(this) { onClick() }
                 TabIcons.apply(this, icon, 38, 14)
             }
 
@@ -17447,6 +17787,7 @@ class MainActivity : AppCompatActivity() {
             .setTitle("Do you really want to clear the log?")
             .setView(content)
             .create()
+        dialog.window?.setWindowAnimations(0)
 
         fun bigButton(label: String, icon: String, fill: Int, stroke: Int, onClick: () -> Unit): TextView =
             TextView(this).apply {
@@ -17459,12 +17800,39 @@ class MainActivity : AppCompatActivity() {
                 isClickable = true
                 isFocusable = true
                 setPadding(dp(16), 0, dp(16), 0)
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(fill)
-                    setStroke(dp(2), stroke)
-                    cornerRadius = dp(14).toFloat()
+                // Strong colour change while pressed (bright red for the red
+                // button, bright blue for the blue one).
+                // Same bright press colour for every button (red ones too),
+                // with dark text on it while pressed.
+                val pressedFill = Color.parseColor("#4FC3F7")
+                setTextColor(pressDarkText(Color.WHITE))
+                background = android.graphics.drawable.StateListDrawable().apply {
+                    addState(
+                        intArrayOf(android.R.attr.state_pressed),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(pressedFill)
+                            setStroke(dp(3), Color.WHITE)
+                            cornerRadius = dp(14).toFloat()
+                        }
+                    )
+                    addState(
+                        intArrayOf(android.R.attr.state_activated),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(pressedFill)
+                            setStroke(dp(3), Color.WHITE)
+                            cornerRadius = dp(14).toFloat()
+                        }
+                    )
+                    addState(
+                        intArrayOf(),
+                        android.graphics.drawable.GradientDrawable().apply {
+                            setColor(fill)
+                            setStroke(dp(2), stroke)
+                            cornerRadius = dp(14).toFloat()
+                        }
+                    )
                 }
-                setOnClickListener { onClick() }
+                litClick(this) { onClick() }
                 TabIcons.apply(this, icon, 38, 14)
             }
 
@@ -17693,7 +18061,7 @@ class PieceBarView(context: android.content.Context) : android.view.View(context
     // missing = grey, white outline. Lit cells are widened by one pixel on
     // each side so single pieces stay visible.
     private val trackPaint = android.graphics.Paint().apply {
-        color = Color.rgb(36, 43, 51)
+        color = Color.rgb(84, 96, 112)
     }
     private val borderPaint = android.graphics.Paint().apply {
         color = Color.rgb(236, 239, 241)
@@ -17704,6 +18072,16 @@ class PieceBarView(context: android.content.Context) : android.view.View(context
 
     private val haveRgb = intArrayOf(46, 168, 255)
     private val dlRgb = intArrayOf(0, 255, 106)
+
+    private var label: String = ""
+
+    // Text drawn in the middle of the bar.
+    fun setLabel(text: String) {
+        if (text != label) {
+            label = text
+            invalidate()
+        }
+    }
 
     fun setStates(newStates: String) {
         if (newStates != states) {
@@ -17733,15 +18111,24 @@ class PieceBarView(context: android.content.Context) : android.view.View(context
 
                 var have = 0
                 var downloading = 0
+                var skipped = 0
 
                 for (i in from until to) {
                     when (states[i]) {
                         '2' -> have++
                         '1' -> downloading++
+                        'x' -> skipped++
                     }
                 }
 
-                if (have == 0 && downloading == 0) continue
+                if (have == 0 && downloading == 0) {
+                    // Pieces of unticked (skipped) files get their own darker colour.
+                    if (skipped > 0 && skipped == to - from) {
+                        cellPaint.color = Color.rgb(142, 90, 107)
+                        canvas.drawRect(x.toFloat(), 0f, x + 1f, h, cellPaint)
+                    }
+                    continue
+                }
 
                 val count = (to - from).toFloat()
                 val a = have / count
@@ -17768,6 +18155,7 @@ class PieceBarView(context: android.content.Context) : android.view.View(context
         }
 
         canvas.drawRect(1f, 1f, w - 1f, h - 1f, borderPaint)
+        drawBarLabel(canvas, w.toFloat(), h, label)
     }
 }
 
@@ -17788,8 +18176,18 @@ class AvailabilityBarView(context: android.content.Context) : android.view.View(
     private val cellPaint = android.graphics.Paint()
 
     private val low = intArrayOf(0xFF, 0x00, 0x30)
-    private val mid = intArrayOf(0xD5, 0x00, 0xFF)
+    private val mid = intArrayOf(0x5C, 0x3B, 0xFF)
     private val high = intArrayOf(0x00, 0xE1, 0xFF)
+
+    private var label: String = ""
+
+    // Text drawn in the middle of the bar.
+    fun setLabel(text: String) {
+        if (text != label) {
+            label = text
+            invalidate()
+        }
+    }
 
     fun setAvailability(newData: String) {
         if (newData != data) {
@@ -17852,6 +18250,7 @@ class AvailabilityBarView(context: android.content.Context) : android.view.View(
         }
 
         canvas.drawRect(1f, 1f, w - 1f, h - 1f, borderPaint)
+        drawBarLabel(canvas, w.toFloat(), h, label)
     }
 }
 
@@ -18041,12 +18440,91 @@ private object DialogIcons {
 private class IconDialogBuilder(context: android.content.Context) :
     AlertDialog.Builder(context) {
 
+    private var positiveListener: android.content.DialogInterface.OnClickListener? = null
+    private var negativeListener: android.content.DialogInterface.OnClickListener? = null
+    private var neutralListener: android.content.DialogInterface.OnClickListener? = null
+
+    // The click listeners are kept here so the dialog's own buttons can show
+    // the strong pressed colour for a moment before the dialog closes.
+    override fun setPositiveButton(
+        text: CharSequence?,
+        listener: android.content.DialogInterface.OnClickListener?
+    ): AlertDialog.Builder {
+        positiveListener = listener
+        return super.setPositiveButton(text, null)
+    }
+
+    override fun setNegativeButton(
+        text: CharSequence?,
+        listener: android.content.DialogInterface.OnClickListener?
+    ): AlertDialog.Builder {
+        negativeListener = listener
+        return super.setNegativeButton(text, null)
+    }
+
+    override fun setNeutralButton(
+        text: CharSequence?,
+        listener: android.content.DialogInterface.OnClickListener?
+    ): AlertDialog.Builder {
+        neutralListener = listener
+        return super.setNeutralButton(text, null)
+    }
+
+    private fun lightUp(
+        dialog: AlertDialog,
+        which: Int,
+        listener: android.content.DialogInterface.OnClickListener?
+    ) {
+        val button = dialog.getButton(which) ?: return
+        val d = button.resources.displayMetrics.density
+        val pressedBg = android.graphics.drawable.GradientDrawable().apply {
+            setColor(Color.parseColor("#4FC3F7"))
+            cornerRadius = 8f * d
+            setStroke((2f * d).toInt().coerceAtLeast(1), Color.WHITE)
+        }
+        val states = android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressedBg)
+            addState(intArrayOf(android.R.attr.state_activated), pressedBg)
+            addState(intArrayOf(), android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        }
+        // A theme tint on the dialog button would turn the bright fill grey.
+        button.backgroundTintList = null
+        button.stateListAnimator = null
+        button.isAllCaps = false
+        button.background = states
+        val dark = Color.parseColor("#00152E")
+        val normalText = button.textColors.defaultColor
+        button.setTextColor(
+            android.content.res.ColorStateList(
+                arrayOf(
+                    intArrayOf(android.R.attr.state_pressed),
+                    intArrayOf(android.R.attr.state_activated),
+                    intArrayOf()
+                ),
+                intArrayOf(dark, dark, normalText)
+            )
+        )
+        button.setOnClickListener {
+            if (button.isActivated) return@setOnClickListener
+            button.isActivated = true
+            button.postDelayed({
+                dialog.dismiss()
+                listener?.onClick(dialog, which)
+            }, 30L)
+        }
+    }
+
     override fun create(): AlertDialog {
         val dialog = super.create()
+        // Opens at once, without the slow fade-in.
+        dialog.window?.setWindowAnimations(0)
         dialog.setOnShowListener {
             DialogIcons.decorate(dialog.getButton(AlertDialog.BUTTON_POSITIVE))
             DialogIcons.decorate(dialog.getButton(AlertDialog.BUTTON_NEGATIVE))
             DialogIcons.decorate(dialog.getButton(AlertDialog.BUTTON_NEUTRAL))
+            lightUp(dialog, AlertDialog.BUTTON_POSITIVE, positiveListener)
+            lightUp(dialog, AlertDialog.BUTTON_NEGATIVE, negativeListener)
+            lightUp(dialog, AlertDialog.BUTTON_NEUTRAL, neutralListener)
         }
         return dialog
     }
@@ -18423,4 +18901,104 @@ private class BigTickDrawable(
     override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
     @Suppress("OVERRIDE_DEPRECATION")
     override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
+
+// Plain white icons for the Torrent details bar (pause, play, trash). They
+// repaint dark while their button is pressed or lit, on the cyan circle.
+private class BarIconDrawable(var kind: String) : android.graphics.drawable.Drawable() {
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+    private var tint = Color.WHITE
+
+    override fun isStateful(): Boolean = true
+
+    override fun onStateChange(state: IntArray): Boolean {
+        val lit = state.contains(android.R.attr.state_pressed) ||
+            state.contains(android.R.attr.state_activated)
+        val c = if (lit && kind != "back") Color.parseColor("#00152E") else Color.WHITE
+        if (c == tint) return false
+        tint = c
+        invalidateSelf()
+        return true
+    }
+
+    override fun draw(canvas: android.graphics.Canvas) {
+        val b = bounds
+        val u = minOf(b.width(), b.height()) / 48f
+        val ox = b.left + (b.width() - 48f * u) / 2f
+        val oy = b.top + (b.height() - 48f * u) / 2f
+        paint.color = tint
+        paint.style = android.graphics.Paint.Style.FILL
+        fun rect(l: Float, t: Float, r: Float, bt: Float, rad: Float = 0f) {
+            canvas.drawRoundRect(
+                android.graphics.RectF(ox + l * u, oy + t * u, ox + r * u, oy + bt * u),
+                rad * u, rad * u, paint
+            )
+        }
+        when (kind) {
+            "pause" -> {
+                rect(13f, 10f, 21f, 38f, 2f)
+                rect(27f, 10f, 35f, 38f, 2f)
+            }
+            "play" -> {
+                val path = android.graphics.Path().apply {
+                    moveTo(ox + 15f * u, oy + 9f * u)
+                    lineTo(ox + 15f * u, oy + 39f * u)
+                    lineTo(ox + 39f * u, oy + 24f * u)
+                    close()
+                }
+                canvas.drawPath(path, paint)
+            }
+            "back" -> {
+                paint.style = android.graphics.Paint.Style.STROKE
+                paint.strokeWidth = 1.9f * u
+                paint.strokeCap = android.graphics.Paint.Cap.ROUND
+                paint.strokeJoin = android.graphics.Paint.Join.ROUND
+                val path = android.graphics.Path().apply {
+                    moveTo(ox + 41f * u, oy + 24f * u)
+                    lineTo(ox + 24f * u, oy + 24f * u)
+                    moveTo(ox + 31f * u, oy + 17f * u)
+                    lineTo(ox + 24f * u, oy + 24f * u)
+                    lineTo(ox + 31f * u, oy + 31f * u)
+                }
+                canvas.drawPath(path, paint)
+            }
+            else -> {
+                rect(8f, 11f, 40f, 16f, 2f)
+                rect(18f, 7f, 30f, 12f, 2f)
+                rect(12f, 18f, 36f, 41f, 3f)
+            }
+        }
+    }
+
+    override fun setAlpha(alpha: Int) {}
+    override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {}
+    @Suppress("OVERRIDE_DEPRECATION")
+    override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+}
+
+
+// Bold white text centred in a bar, with a dark outline so it reads on any
+// colour (blue, green, red, purple).
+private val barLabelFill = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.WHITE
+    typeface = android.graphics.Typeface.DEFAULT_BOLD
+    textAlign = android.graphics.Paint.Align.CENTER
+}
+private val barLabelEdge = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.parseColor("#CC000000")
+    typeface = android.graphics.Typeface.DEFAULT_BOLD
+    textAlign = android.graphics.Paint.Align.CENTER
+    style = android.graphics.Paint.Style.STROKE
+}
+
+private fun drawBarLabel(canvas: android.graphics.Canvas, w: Float, h: Float, text: String) {
+    if (text.isEmpty()) return
+    val size = h * 0.5f
+    barLabelFill.textSize = size
+    barLabelEdge.textSize = size
+    barLabelEdge.strokeWidth = size * 0.18f
+    val y = h / 2f - (barLabelFill.ascent() + barLabelFill.descent()) / 2f
+    canvas.drawText(text, w / 2f, y, barLabelEdge)
+    canvas.drawText(text, w / 2f, y, barLabelFill)
 }

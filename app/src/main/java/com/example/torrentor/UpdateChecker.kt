@@ -246,6 +246,40 @@ object UpdateChecker {
         }
     }
 
+    // Press feedback helpers. The pressed colour is also used for the "activated"
+    // state, which is switched on at the tap and stays for a moment, so even a
+    // very quick tap shows the strong colour before the action runs.
+    private fun stateBg(
+        normal: android.graphics.drawable.Drawable,
+        makePressed: () -> android.graphics.drawable.Drawable
+    ): android.graphics.drawable.StateListDrawable =
+        android.graphics.drawable.StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), makePressed())
+            addState(intArrayOf(android.R.attr.state_activated), makePressed())
+            addState(intArrayOf(), normal)
+        }
+
+    private fun stateText(pressed: Int, normal: Int): android.content.res.ColorStateList =
+        android.content.res.ColorStateList(
+            arrayOf(
+                intArrayOf(android.R.attr.state_pressed),
+                intArrayOf(android.R.attr.state_activated),
+                intArrayOf()
+            ),
+            intArrayOf(pressed, pressed, normal)
+        )
+
+    private fun litClick(v: android.view.View, action: () -> Unit) {
+        v.setOnClickListener {
+            if (v.isActivated) return@setOnClickListener
+            v.isActivated = true
+            v.postDelayed({
+                action()
+                v.isActivated = false
+            }, 30L)
+        }
+    }
+
     private fun pillButton(
         activity: Activity,
         label: String,
@@ -276,18 +310,23 @@ object UpdateChecker {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             gravity = android.view.Gravity.CENTER
             letterSpacing = 0.05f
-            background = android.graphics.drawable.RippleDrawable(
-                android.content.res.ColorStateList.valueOf(android.graphics.Color.argb(70, 255, 255, 255)),
-                fill, mask
-            )
+            // Strong colour change while pressed: bright teal, dark text.
+            background = stateBg(fill) {
+                android.graphics.drawable.GradientDrawable().apply {
+                    setColor(android.graphics.Color.parseColor("#4FC3F7"))
+                    cornerRadius = radius
+                    if (blackOutline) setStroke(px(activity, 3), android.graphics.Color.WHITE)
+                }
+            }
+            setTextColor(stateText(android.graphics.Color.parseColor("#00152E"), android.graphics.Color.WHITE))
             isClickable = true
-            setOnClickListener { onClick() }
+            litClick(this) { onClick() }
             layoutParams = android.widget.LinearLayout.LayoutParams(
                 android.widget.LinearLayout.LayoutParams.MATCH_PARENT, px(activity, 50)
             )
             when (label) {
                 "DOWNLOAD NOW" -> TabIcons.apply(this, "download", 22, 10)
-                "OK" -> TabIcons.apply(this, "check", 22, 10)
+                "OK" -> TabIcons.apply(this, "checkdeep", 22, 10)
             }
         }
     }
@@ -304,6 +343,7 @@ object UpdateChecker {
                 android.view.WindowManager.LayoutParams.WRAP_CONTENT
             )
         }
+        dialog.window?.setWindowAnimations(0)
         dialog.show()
     }
 
@@ -430,7 +470,17 @@ object UpdateChecker {
         panel.addView(
             android.widget.TextView(activity).apply {
                 text = "Tap here for release notes"
-                setTextColor(android.graphics.Color.parseColor("#4FD1C5"))
+                setTextColor(stateText(android.graphics.Color.parseColor("#00152E"), android.graphics.Color.parseColor("#4FD1C5")))
+                // Strong colour change while pressed.
+                background = stateBg(
+                    android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT)
+                ) {
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(android.graphics.Color.parseColor("#4FC3F7"))
+                        setStroke(px(activity, 3), android.graphics.Color.WHITE)
+                        cornerRadius = px(activity, 8).toFloat()
+                    }
+                }
                 textSize = 17f
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
                 paintFlags = paintFlags or android.graphics.Paint.UNDERLINE_TEXT_FLAG
@@ -438,7 +488,7 @@ object UpdateChecker {
                 setPadding(px(activity, 6), px(activity, 12), px(activity, 6), px(activity, 12))
                 isClickable = true
                 isFocusable = true
-                setOnClickListener {
+                litClick(this) {
                     dialog.dismiss()
                     showInstalledNotes(activity)
                 }
@@ -470,6 +520,7 @@ object UpdateChecker {
                 android.view.WindowManager.LayoutParams.WRAP_CONTENT
             )
         }
+        dialog.window?.setWindowAnimations(0)
         dialog.show()
     }
 
@@ -789,12 +840,23 @@ object UpdateChecker {
                 setPadding(px(activity, 14), 0, px(activity, 14), 0)
                 isClickable = true
                 isFocusable = true
-                background = android.graphics.drawable.GradientDrawable().apply {
-                    setColor(fill)
-                    setStroke(px(activity, 3), android.graphics.Color.BLACK)
-                    cornerRadius = px(activity, 26).toFloat()
+                // Strong colour change while pressed (bright, dark text).
+                val brightFill = android.graphics.Color.parseColor("#4FC3F7")
+                background = stateBg(
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(fill)
+                        setStroke(px(activity, 3), android.graphics.Color.BLACK)
+                        cornerRadius = px(activity, 26).toFloat()
+                    }
+                ) {
+                    android.graphics.drawable.GradientDrawable().apply {
+                        setColor(brightFill)
+                        setStroke(px(activity, 3), android.graphics.Color.WHITE)
+                        cornerRadius = px(activity, 26).toFloat()
+                    }
                 }
-                setOnClickListener { onClick() }
+                setTextColor(stateText(android.graphics.Color.parseColor("#00152E"), android.graphics.Color.WHITE))
+                litClick(this) { onClick() }
                 TabIcons.apply(this, icon, 32, 12)
             }
         if (mode == 0) {
@@ -848,6 +910,7 @@ object UpdateChecker {
                 (activity.resources.displayMetrics.heightPixels * 0.96f).toInt()
             )
         }
+        dialog.window?.setWindowAnimations(0)
         dialog.show()
     }
 
@@ -989,12 +1052,22 @@ object UpdateChecker {
         setPadding(px(activity, 14), 0, px(activity, 14), 0)
         isClickable = true
         isFocusable = true
-        background = android.graphics.drawable.GradientDrawable().apply {
-            setColor(fill)
-            setStroke(px(activity, 3), android.graphics.Color.BLACK)
-            cornerRadius = 0f
+        // Strong colour change while pressed: bright blue, dark text.
+        background = stateBg(
+            android.graphics.drawable.GradientDrawable().apply {
+                setColor(fill)
+                setStroke(px(activity, 3), android.graphics.Color.BLACK)
+                cornerRadius = 0f
+            }
+        ) {
+            android.graphics.drawable.GradientDrawable().apply {
+                setColor(android.graphics.Color.parseColor("#4FC3F7"))
+                setStroke(px(activity, 3), android.graphics.Color.WHITE)
+                cornerRadius = 0f
+            }
         }
-        setOnClickListener { onClick() }
+        setTextColor(stateText(android.graphics.Color.parseColor("#00152E"), android.graphics.Color.WHITE))
+        litClick(this) { onClick() }
         TabIcons.apply(this, icon, 32, 12)
     }
 
