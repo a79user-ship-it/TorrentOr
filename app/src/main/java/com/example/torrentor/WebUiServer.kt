@@ -4766,6 +4766,10 @@ object WebUiServer {
   /* The file-selection panel sizes itself to its padding box: keep it as before. */
   #uploadPanel { padding-top: 62px !important; }
   #uploadPanel::before { display: none; }
+  /* Solid band behind the floating + Add / Refresh buttons so the list never
+     shows through them while a panel scrolls. */
+  #floatStrip { position: fixed; top: 0; left: 0; right: 0; height: 56px; z-index: 59; display: none;
+    background: var(--bg); pointer-events: none; }
   #floatAddBtn {
     position: fixed; top: 12px; left: 16px; z-index: 60; display: none;
     padding: 8px 14px; font-size: 14px;
@@ -9478,7 +9482,7 @@ function filePinBar(index, pos) {
   // Sticky offsets are measured from the panel's content box, which excludes
   // its 96px bottom padding: -50px puts the bottom bar just above the status
   // strip, and 56px keeps the top bar below the floating + Add / Refresh buttons.
-  const where = (pos === 'top') ? 'top:122px;' : 'bottom:-50px;';
+  const where = (pos === 'top') ? 'top:56px;' : 'bottom:-50px;';
   return '<div style="position:sticky;' + where + 'z-index:35;background:var(--bg);padding:6px 0;margin:0;">' +
     '<div class="actions" style="margin:0 0 6px 0;flex-wrap:nowrap;">' +
       '<button class="secondary" style="flex:1;" onclick="setAllPriorityChecks(true)">' + iconSvg('selectall') + 'Select All</button>' +
@@ -11935,6 +11939,10 @@ function showRefreshToast(text, bad) {
   const anchor = document.createElement('div');
   rowA.parentNode.insertBefore(anchor, rowA);
 
+  const floatStrip = document.createElement('div');
+  floatStrip.id = 'floatStrip';
+  document.body.appendChild(floatStrip);
+
   const floatBtn = document.createElement('button');
   floatBtn.id = 'floatAddBtn';
   floatBtn.textContent = '+ Add';
@@ -12000,6 +12008,7 @@ function showRefreshToast(text, bad) {
   function updateFloatButtons() {
     if (isOpen()) {
       floatBtn.style.display = 'none';
+      floatStrip.style.display = 'none';
       if (floatRefresh) floatRefresh.style.display = 'none';
       return;
     }
@@ -12008,6 +12017,7 @@ function showRefreshToast(text, bad) {
       if (getComputedStyle(p).display !== 'none') any = true;
     });
     floatBtn.style.display = any ? 'block' : 'none';
+    floatStrip.style.display = any ? 'block' : 'none';
     if (floatRefresh) floatRefresh.style.display = any ? 'inline-flex' : 'none';
   }
   setInterval(updateFloatButtons, 300);
