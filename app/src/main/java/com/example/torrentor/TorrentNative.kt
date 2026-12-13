@@ -139,6 +139,8 @@ object TorrentNative {
     external fun setTorrentFilePriorities(index: Int, selectedIndexes: String)
     external fun getTorrentFiles(path: String): String
     external fun getDetailedStatus(): String
+    // One line per torrent (same order as getDetailedStatus): "ratio|total size|uploaded".
+    external fun getTorrentCardStats(): String
 
     external fun pauseAll()
     external fun resumeAll()

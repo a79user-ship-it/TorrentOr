@@ -14333,6 +14333,13 @@ class MainActivity : AppCompatActivity() {
 
         listLayout.removeAllViews()
 
+        // Ratio / size / uploaded for every card in one native call.
+        val cardStatLines = try {
+            TorrentNative.getTorrentCardStats().lines().filter { it.isNotBlank() }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+
         for (item in filteredLines) {
             val position = item.index
             val line = item.value
@@ -14351,8 +14358,11 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
+            // ETA stays on every card, finished torrents included.
+            val shownLine = line
+
             val label = TextView(this).apply {
-                text = colourStatus(line)
+                text = colourStatus(shownLine)
                 setTextColor(Color.WHITE)
                 textSize = 15f
             }
@@ -14517,6 +14527,70 @@ class MainActivity : AppCompatActivity() {
             card.addView(progressBar)
             card.addView(buttonRow)
             card.addView(buttonRow2)
+
+            // Bottom line of the card: Share ratio, Size and Uploaded.
+            val cardStats = cardStatLines.getOrNull(position)?.split("|")
+            if (cardStats != null && cardStats.size == 3) {
+                // One line only. Share ratio sits at the left edge and Uploaded
+                // at the right edge; Size takes all the room between them and
+                // is centred in it, so it is exactly midway between the two.
+                // Size shrinks a little on a narrow screen instead of wrapping.
+                // Labels: amber on the dark card colours, black on the light ones
+                // (the default blue card and orange), where amber can't be read.
+                // Values: bold white.
+                val cardTheme = getSharedPreferences("prefs", MODE_PRIVATE)
+                    .getString("theme_color", "blue")
+                val darkCardThemes = setOf(
+                    "red", "black", "purple", "green", "amoled", "rose", "ash", "darkblue", "deepblue"
+                )
+                val statLabelColor = if (cardTheme in darkCardThemes) {
+                    Color.parseColor("#FFC107")
+                } else {
+                    Color.BLACK
+                }
+                fun statCell(label: String, value: String, g: Int, flexible: Boolean): TextView = TextView(this).apply {
+                    val sp = android.text.SpannableString(label + value)
+                    sp.setSpan(
+                        android.text.style.ForegroundColorSpan(statLabelColor),
+                        0, label.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    sp.setSpan(
+                        android.text.style.ForegroundColorSpan(Color.WHITE),
+                        label.length, sp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    sp.setSpan(
+                        android.text.style.StyleSpan(android.graphics.Typeface.BOLD),
+                        0, sp.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    text = sp
+                    setTextColor(Color.WHITE)
+                    textSize = 12f
+                    gravity = g
+                    maxLines = 1
+                    setHorizontallyScrolling(false)
+                    if (flexible && android.os.Build.VERSION.SDK_INT >= 26) {
+                        setAutoSizeTextTypeUniformWithConfiguration(
+                            9, 12, 1, android.util.TypedValue.COMPLEX_UNIT_SP
+                        )
+                    }
+                    layoutParams = if (flexible) {
+                        LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    } else {
+                        LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        )
+                    }
+                }
+                val statRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 12, 0, 0)
+                }
+                statRow.addView(statCell("Share ratio: ", cardStats[0], android.view.Gravity.START, false))
+                statRow.addView(statCell("Size: ", cardStats[1], android.view.Gravity.CENTER_HORIZONTAL, true))
+                statRow.addView(statCell("Uploaded: ", cardStats[2], android.view.Gravity.END, false))
+                card.addView(statRow)
+            }
 
             listLayout.addView(card)
         }

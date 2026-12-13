@@ -1877,6 +1877,59 @@ Java_com_example_torrentor_TorrentNative_setTorrentFilePriorities(
 
 extern "C"
 JNIEXPORT jstring JNICALL
+Java_com_example_torrentor_TorrentNative_getTorrentCardStats(
+        JNIEnv* env,
+        jobject) {
+
+    std::lock_guard<std::mutex> lock(g_mutex);
+
+    // One line per torrent, in the same order as getDetailedStatus (invalid
+    // handles are skipped in both): "ratio|total size|uploaded".
+    std::string output;
+
+    for (auto& handle : g_handles) {
+        if (!handle.is_valid()) {
+            continue;
+        }
+
+        lt::torrent_status st;
+
+        try {
+            st = handle.status();
+        } catch (...) {
+            output += "--|--|--\n";
+            continue;
+        }
+
+        long long downloaded = static_cast<long long>(st.total_wanted_done);
+        long long uploaded = static_cast<long long>(st.all_time_upload);
+        long long totalSize = static_cast<long long>(st.total_wanted);
+
+        double ratio = 0.0;
+        if (downloaded > 0) {
+            ratio = static_cast<double>(uploaded) / static_cast<double>(downloaded);
+        }
+
+        char ratioBuf[32];
+        if (ratio > 0.0 && ratio < 0.1) {
+            std::snprintf(ratioBuf, sizeof(ratioBuf), "%.3f", ratio);
+        } else {
+            std::snprintf(ratioBuf, sizeof(ratioBuf), "%.2f", ratio);
+        }
+
+        output += std::string(ratioBuf);
+        output += "|";
+        output += formatBytes(totalSize);
+        output += "|";
+        output += formatBytes(uploaded);
+        output += "\n";
+    }
+
+    return env->NewStringUTF(output.c_str());
+}
+
+extern "C"
+JNIEXPORT jstring JNICALL
 Java_com_example_torrentor_TorrentNative_getDetailedStatus(
         JNIEnv* env,
         jobject) {

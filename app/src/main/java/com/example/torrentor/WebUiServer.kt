@@ -997,6 +997,14 @@ object WebUiServer {
         val stillPendingHashes = mutableSetOf<String>()
         val queueRank = TorrentQueue.rankMap(context)
 
+        // Ratio / size / uploaded per torrent (same order as the status lines).
+        val cardStatLines = try {
+            TorrentNative.getTorrentCardStats().lines().filter { it.isNotBlank() }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        var cardStatPos = 0
+
         if (raw.isNotBlank() && raw != "No torrents" && raw != "No active torrents") {
             var index = 1
 
@@ -1005,6 +1013,12 @@ object WebUiServer {
                     index++
                     continue
                 }
+
+                val cardStat = cardStatLines.getOrNull(cardStatPos)?.split("|")
+                cardStatPos++
+                val statRatio = cardStat?.getOrNull(0) ?: "--"
+                val statSize = cardStat?.getOrNull(1) ?: "--"
+                val statUploaded = cardStat?.getOrNull(2) ?: "--"
 
                 val fields = line.split(" • ")
                 val name = fields.getOrNull(0) ?: "Torrent $index"
@@ -1099,6 +1113,9 @@ object WebUiServer {
                 torrents.append("\"seeds\":").append(jsonString(seeds)).append(",")
                 torrents.append("\"peers\":").append(jsonString(peers)).append(",")
                 torrents.append("\"eta\":").append(jsonString(eta)).append(",")
+                torrents.append("\"ratio\":").append(jsonString(statRatio)).append(",")
+                torrents.append("\"totalSizeText\":").append(jsonString(statSize)).append(",")
+                torrents.append("\"uploaded\":").append(jsonString(statUploaded)).append(",")
                 torrents.append("\"addedTimestamp\":").append(addedTimestamp).append(",")
                 torrents.append("\"queuePos\":").append(queuePos).append(",")
                 torrents.append("\"totalBytes\":").append(totalBytes)
@@ -6524,6 +6541,11 @@ function render(torrents) {
         '<button class="secondary" onclick="doAction(\'force_reannounce\', ' + t.index + ')">' + iconSvg('reannounce') + 'Force Reannounce</button>' +
         '<button class="danger" onclick="doRemove(' + t.index + ', false)">' + iconSvg('trashred') + 'Remove</button>' +
         '<button class="danger" onclick="doRemove(' + t.index + ', true)">' + iconSvg('trashred') + 'Remove + Files</button>' +
+      '</div>' +
+      '<div class="meta" style="display:flex;justify-content:space-between;gap:8px;margin-top:10px;font-size:12.5px;white-space:nowrap;">' +
+        '<span><b style="color:#FFC107;">Share ratio: </b><b style="color:#FFFFFF;">' + escapeHtml(t.ratio || '--') + '</b></span>' +
+        '<span><b style="color:#FFC107;">Size: </b><b style="color:#FFFFFF;">' + escapeHtml(t.totalSizeText || '--') + '</b></span>' +
+        '<span><b style="color:#FFC107;">Uploaded: </b><b style="color:#FFFFFF;">' + escapeHtml(t.uploaded || '--') + '</b></span>' +
       '</div>' +
     '</div>';
   }).join('');
