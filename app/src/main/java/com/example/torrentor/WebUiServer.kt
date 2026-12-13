@@ -4967,10 +4967,10 @@ object WebUiServer {
   <div id="freeSpace">Free space: --</div>
   </div>
   <div id="pauseReason" style="display:none;font-size:14px;color:#FFB300;margin:0 0 8px 0;"></div>
-  <div id="periodRow" style="display:flex;align-items:center;gap:12px;margin:0 0 8px 0;position:relative;">
+  <div id="periodRow" style="display:flex;flex-wrap:wrap;align-items:center;gap:0 12px;margin:0 0 12px 0;padding:8px 14px;background:#2D2D2D;border-radius:0;position:relative;">
     <span style="font-weight:700;font-size:17px;color:var(--text);">Period:</span>
-    <div id="periodBtn" role="button" tabindex="0" aria-haspopup="listbox" style="cursor:pointer;user-select:none;background:#2D2D2D;border:3px solid #000;border-radius:0;color:#fff;font-size:17px;font-weight:700;padding:10px 16px;min-height:26px;">1 Minute &#9662;</div>
-    <div id="periodMenu" role="listbox" style="display:none;position:absolute;left:84px;top:100%;z-index:60;min-width:190px;background:#2D2D2D;border:3px solid #000;border-radius:0;padding:4px 0;box-shadow:0 8px 24px rgba(0,0,0,.45);"></div>
+    <div id="periodBtn" role="button" tabindex="0" aria-haspopup="listbox" style="cursor:pointer;user-select:none;background:#2D2D2D;border:4px solid #9E9E9E;border-radius:0;color:#fff;font-size:17px;font-weight:700;padding:10px 16px;min-height:26px;">1 Minute &#9662;</div>
+    <div id="periodMenu" role="listbox" style="display:none;flex:0 0 auto;box-sizing:border-box;width:52.8vw;min-width:190px;max-width:300px;margin-top:-4px;background:#2D2D2D;border:4px solid #9E9E9E;border-radius:0;padding:4px 0;"></div>
   </div>
   <canvas id="speedGraphCanvas" width="600" height="450" style="width:100%;height:450px;display:block;margin-bottom:12px;"></canvas>
 
@@ -5863,13 +5863,10 @@ function setupPeriodMenu() {
     if (menu.style.display === 'none') {
       buildMenu();
       menu.style.display = 'block';
-      // Not enough room below the button for every choice: keep the menu
-      // inside the screen and let it scroll.
-      const room = window.innerHeight - btn.getBoundingClientRect().bottom - 16;
-      menu.style.maxHeight = Math.max(160, room) + 'px';
-      menu.style.overflowY = 'auto';
-      menu.style.overscrollBehavior = 'contain';
-      menu.style.webkitOverflowScrolling = 'touch';
+      // Same size as the app's list, left edge under the button; the speed
+      // graph below it is pushed down while it is open.
+      const rowPadLeft = parseFloat(getComputedStyle(menu.parentNode).paddingLeft) || 0;
+      menu.style.marginLeft = Math.max(0, btn.offsetLeft - rowPadLeft) + 'px';
     } else {
       menu.style.display = 'none';
     }
@@ -5921,7 +5918,7 @@ function drawLineAreaGraph(canvasId, seriesA, seriesB, colorA, colorB, readout) 
 
   ctx.clearRect(0, 0, w, h);
 
-  const cornerRadius = 12;
+  const cornerRadius = 0;
   ctx.fillStyle = '#2D2D2D';
   roundRectPath(ctx, 0, 0, w, h, cornerRadius);
   ctx.fill();

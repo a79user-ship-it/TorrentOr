@@ -71,7 +71,7 @@ class SpeedGraphView @JvmOverloads constructor(
     }
 
     private val panelRect = RectF()
-    private val cornerRadius = 24f
+    private val cornerRadius = 0f
 
     // Latest real speeds for the readout (the drawn series can be averaged
     // over a long period, so its last point is not the speed right now).

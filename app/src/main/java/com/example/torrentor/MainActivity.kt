@@ -2427,7 +2427,7 @@ class MainActivity : AppCompatActivity() {
             setPadding((16 * periodDensity).toInt(), 0, (16 * periodDensity).toInt(), 0)
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(Color.parseColor("#2D2D2D"))
-                setStroke((3 * periodDensity).toInt(), Color.BLACK)
+                setStroke((3 * periodDensity).toInt(), Color.parseColor("#9E9E9E"))
                 cornerRadius = 0f
             }
             setOnClickListener { togglePeriodList(this) }
@@ -2452,10 +2452,12 @@ class MainActivity : AppCompatActivity() {
         val periodListBox = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = android.view.View.GONE
-            setPadding(0, (4 * periodDensity).toInt(), 0, (4 * periodDensity).toInt())
+            // Left/right padding = the outline width, so the blue selected row
+            // sits inside the black outline instead of covering it.
+            setPadding((3 * periodDensity).toInt(), (4 * periodDensity).toInt(), (3 * periodDensity).toInt(), (4 * periodDensity).toInt())
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(Color.parseColor("#2D2D2D"))
-                setStroke((3 * periodDensity).toInt(), Color.BLACK)
+                setStroke((3 * periodDensity).toInt(), Color.parseColor("#9E9E9E"))
                 cornerRadius = 0f
             }
         }
@@ -2463,6 +2465,9 @@ class MainActivity : AppCompatActivity() {
         root.addView(
             periodListBox,
             LinearLayout.LayoutParams((190 * periodDensity).toInt(), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                // Pull the list up over the row's bottom padding so it touches
+                // the Period button (outlines overlap) instead of floating below it.
+                topMargin = -(11 * periodDensity).toInt()
                 bottomMargin = (8 * periodDensity).toInt()
             }
         )
