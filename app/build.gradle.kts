@@ -39,8 +39,8 @@ android {
 
         // (changed) Raise versionCode with every release you install over an
         // older one. Android refuses an update whose versionCode is lower.
-        versionCode = 830
-        versionName = "9.09"
+        versionCode = 835
+        versionName = "9.14"
 
         // The ndk filter and split APKs cannot be used together.
         if (!splitApks) {

@@ -4826,6 +4826,8 @@ object WebUiServer {
   #statusBar .sbSep { color: #8A93A3; }
   #freeSpace { font-size: 14px; margin: 0 0 8px 0; white-space: pre-line; }
   #freeSpace.low { color: #FF5252; }
+  /* Title, speeds and free space stay on screen while the page scrolls. */
+  #pinHeader { position: sticky; top: 0; z-index: 29; background: var(--bg); margin: 0 -16px; padding: 4px 16px 2px; }
   #trkBtn { background: none; border: none; color: #9AA4B2; font-size: 26px; line-height: 1; padding: 0; cursor: pointer; vertical-align: middle; }
   #trkBtnWrap { display: flex; flex-direction: column; align-items: center; margin-right: 10px; cursor: pointer; }
   #trkBtnWrap .thRing { width: 22px; height: 22px; border: 2px solid #FFB300; border-radius: 50%; color: #FFB300;
@@ -4900,9 +4902,11 @@ object WebUiServer {
 </style>
 </head>
 <body>
-  <div id="trkTitleRow"><div id="trkBtnWrap"><button id="trkBtn" type="button" aria-label="Tracker hosts">&#9776;</button><span class="thRing">TH</span><span class="thTxt">Tracker<br>Hosts</span></div><div id="titleGroup"><h1>TorrentOr</h1><span id="appVersion" style="margin-left:4px;align-self:flex-start;padding-bottom:0;font-size:16px;font-weight:600;color:var(--text);">__APP_VERSION__</span></div><div id="topRightBtns"><button id="refreshBtn" type="button" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg><span class="lbl">Refresh</span></button><button id="updateBtn" type="button" aria-label="Check for updates"><svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5v11" stroke="#43A047" stroke-width="2.8"/><path d="M7 9l5 5 5-5" stroke="#43A047" stroke-width="2.8"/><path d="M5 20.2h14" stroke="#ECEFF1" stroke-width="4"/><path d="M5 20.2h14" stroke="#0A2558" stroke-width="2.4"/><path d="M5 20.2h8.6" stroke="#43A047" stroke-width="2.4"/></svg><span class="lbl">Check for<br>updates</span></button></div></div>
   <div id="trkScrim"></div>
   <div id="trkPanel"><h2>Trackers</h2><div id="trkRows"></div></div>
+
+  <div id="pinHeader">
+  <div id="trkTitleRow"><div id="trkBtnWrap"><button id="trkBtn" type="button" aria-label="Tracker hosts">&#9776;</button><span class="thRing">TH</span><span class="thTxt">Tracker<br>Hosts</span></div><div id="titleGroup"><h1>TorrentOr</h1><span id="appVersion" style="margin-left:4px;align-self:flex-start;padding-bottom:0;font-size:16px;font-weight:600;color:var(--text);">__APP_VERSION__</span></div><div id="topRightBtns"><button id="refreshBtn" type="button" aria-label="Refresh"><svg viewBox="0 0 24 24"><path d="M17.65 6.35A7.958 7.958 0 0 0 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0 1 12 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg><span class="lbl">Refresh</span></button><button id="updateBtn" type="button" aria-label="Check for updates"><svg viewBox="0 0 24 24" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.5v11" stroke="#43A047" stroke-width="2.8"/><path d="M7 9l5 5 5-5" stroke="#43A047" stroke-width="2.8"/><path d="M5 20.2h14" stroke="#ECEFF1" stroke-width="4"/><path d="M5 20.2h14" stroke="#0A2558" stroke-width="2.4"/><path d="M5 20.2h8.6" stroke="#43A047" stroke-width="2.4"/></svg><span class="lbl">Check for<br>updates</span></button></div></div>
 
   <!-- Feature: multi-select batch actions - same five operations as the
        app's own Select Torrents mode (Force Recheck/Reannounce/Pause/
@@ -4940,6 +4944,7 @@ object WebUiServer {
        history API, since the app's own graph works the same way. -->
   <div id="speedSummary" class="meta" style="margin-bottom:2px;"></div>
   <div id="freeSpace">Free space: --</div>
+  </div>
   <div id="pauseReason" style="display:none;font-size:14px;color:#FFB300;margin:0 0 8px 0;"></div>
   <div id="periodRow" style="display:flex;align-items:center;gap:12px;margin:0 0 8px 0;position:relative;">
     <span style="font-weight:700;font-size:17px;color:var(--text);">Period:</span>
@@ -9473,7 +9478,7 @@ function filePinBar(index, pos) {
   // Sticky offsets are measured from the panel's content box, which excludes
   // its 96px bottom padding: -50px puts the bottom bar just above the status
   // strip, and 56px keeps the top bar below the floating + Add / Refresh buttons.
-  const where = (pos === 'top') ? 'top:56px;' : 'bottom:-50px;';
+  const where = (pos === 'top') ? 'top:122px;' : 'bottom:-50px;';
   return '<div style="position:sticky;' + where + 'z-index:35;background:var(--bg);padding:6px 0;margin:0;">' +
     '<div class="actions" style="margin:0 0 6px 0;flex-wrap:nowrap;">' +
       '<button class="secondary" style="flex:1;" onclick="setAllPriorityChecks(true)">' + iconSvg('selectall') + 'Select All</button>' +
@@ -9561,7 +9566,7 @@ function renderFilesPanel() {
         : '';
     body = generalBar + tabActions + '<pre id="tabText" style="white-space:pre-wrap;max-height:360px;overflow:auto;background:#0003;padding:8px;border-radius:6px;"><span class="metaSpin"></span>Loading...<div class="metaBar"><i></i></div></pre>';
   } else {
-    body = '<div class="actions" style="position:sticky;top:0;z-index:5;background:var(--bg);padding:8px 0;margin:0;">' +
+    body = '<div class="actions" style="position:sticky;top:56px;z-index:5;background:var(--bg);padding:8px 0;margin:0;">' +
         '<button class="secondary" onclick="toggleFiles(' + index + ')">Close</button>' +
       '</div>' +
       lastFilesList.map(function(f) { return renderFileRow(index, f); }).join('');
@@ -9623,7 +9628,7 @@ function renderFilesPanel() {
   // pinned while scrolling, so it is always in reach.
   const topClose = (openFilesTab === 'priority' || !(textTabEndpoints[openFilesTab] || openFilesTab === 'swarmhealth'))
     ? ''
-    : '<div class="actions" style="position:sticky;top:0;z-index:5;background:var(--bg);padding:8px 0;margin:0;"><button class="secondary" onclick="toggleFiles(' + index + ')">Close</button></div>';
+    : '<div class="actions" style="position:sticky;top:56px;z-index:5;background:var(--bg);padding:8px 0;margin:0;"><button class="secondary" onclick="toggleFiles(' + index + ')">Close</button></div>';
 
   // Title row: Pause / Resume and Delete stay in reach at the top right.
   const hdrRow = '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:8px;">' +
@@ -9855,9 +9860,15 @@ function askRemoveChoice() {
   });
 }
 
-const HDR_PAUSE_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" style="vertical-align:middle;margin-right:6px;fill:#FFFFFF;"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
-const HDR_PLAY_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" style="vertical-align:middle;margin-right:6px;fill:#FFFFFF;"><path d="M7 4.5v15l13-7.5z"/></svg>';
-const HDR_TRASH_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" style="vertical-align:middle;fill:#FFFFFF;"><path d="M9 3h6v2h5v2H4V5h5z"/><path d="M6 8h12l-1 12.5a1 1 0 0 1-1 .9H8a1 1 0 0 1-1-.9z"/></svg>';
+const HDR_PAUSE_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" style="vertical-align:middle;margin-right:6px;fill:#FFC107;"><rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/></svg>';
+const HDR_PLAY_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" style="vertical-align:middle;margin-right:6px;fill:#66BB6A;"><path d="M7 4.5v15l13-7.5z"/></svg>';
+const HDR_TRASH_SVG = '<svg viewBox="0 0 24 24" width="22" height="22" style="vertical-align:middle;">' +
+  '<path d="M4.6 7.4L6.9 20.2H17.1L19.4 7.4z" fill="#C4504E"/>' +
+  '<path d="M5.4 8L7.5 19.6H8.6L6.5 8z" fill="#F28B82"/>' +
+  '<path d="M18.6 8L16.6 19.6H15.7L17.7 8z" fill="#E57373"/>' +
+  '<path d="M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z" fill="#90A4AE"/>' +
+  '<path d="M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z" fill="#B0BEC5"/>' +
+  '<path d="M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z" fill="#6E2A2C"/></svg>';
 
 function isTorrentPausedNow(index) {
   const t = (lastTorrents || []).find(function(x) { return x.index === index; });
@@ -11985,8 +11996,8 @@ function showRefreshToast(text, bad) {
     if (isOpen() && fileIn.files && fileIn.files.length > 0) setTimeout(closeAdd, 400);
   });
 
-  // Show the button only while some full-screen panel is open.
-  setInterval(function() {
+  // Show the buttons only while some full-screen panel is open.
+  function updateFloatButtons() {
     if (isOpen()) {
       floatBtn.style.display = 'none';
       if (floatRefresh) floatRefresh.style.display = 'none';
@@ -11998,7 +12009,9 @@ function showRefreshToast(text, bad) {
     });
     floatBtn.style.display = any ? 'block' : 'none';
     if (floatRefresh) floatRefresh.style.display = any ? 'inline-flex' : 'none';
-  }, 300);
+  }
+  setInterval(updateFloatButtons, 300);
+
 })();
 </script>
   <div id="statusBar"></div>

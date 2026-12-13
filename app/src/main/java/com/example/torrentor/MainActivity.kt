@@ -18909,13 +18909,16 @@ private class BigTickDrawable(
 private class BarIconDrawable(var kind: String) : android.graphics.drawable.Drawable() {
     private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
     private var tint = Color.WHITE
+    // True while pressed/activated: the coloured icons turn into a dark
+    // silhouette on the cyan press circle.
+    private val lit: Boolean get() = tint != Color.WHITE
 
     override fun isStateful(): Boolean = true
 
     override fun onStateChange(state: IntArray): Boolean {
-        val lit = state.contains(android.R.attr.state_pressed) ||
+        val isLit = state.contains(android.R.attr.state_pressed) ||
             state.contains(android.R.attr.state_activated)
-        val c = if (lit && kind != "back") Color.parseColor("#00152E") else Color.WHITE
+        val c = if (isLit && kind != "back") Color.parseColor("#00152E") else Color.WHITE
         if (c == tint) return false
         tint = c
         invalidateSelf()
@@ -18937,10 +18940,12 @@ private class BarIconDrawable(var kind: String) : android.graphics.drawable.Draw
         }
         when (kind) {
             "pause" -> {
+                if (!lit) paint.color = Color.parseColor("#FFC107")
                 rect(13f, 10f, 21f, 38f, 2f)
                 rect(27f, 10f, 35f, 38f, 2f)
             }
             "play" -> {
+                if (!lit) paint.color = Color.parseColor("#66BB6A")
                 val path = android.graphics.Path().apply {
                     moveTo(ox + 15f * u, oy + 9f * u)
                     lineTo(ox + 15f * u, oy + 39f * u)
@@ -18964,9 +18969,45 @@ private class BarIconDrawable(var kind: String) : android.graphics.drawable.Draw
                 canvas.drawPath(path, paint)
             }
             else -> {
-                rect(8f, 11f, 40f, 16f, 2f)
-                rect(18f, 7f, 30f, 12f, 2f)
-                rect(12f, 18f, 36f, 41f, 3f)
+                // Red bin: body, light edges, grey base, rim and dark opening
+                // (same shapes as the Web UI's bin). Dark silhouette when pressed.
+                val k = 2f * u
+                fun px(v: Float) = ox + v * k
+                fun py(v: Float) = oy + v * k
+                fun fillPath(color: String, build: android.graphics.Path.() -> Unit) {
+                    paint.color = if (lit) tint else Color.parseColor(color)
+                    canvas.drawPath(android.graphics.Path().apply(build), paint)
+                }
+                fun fillOval(color: String, cx: Float, cy: Float, rx: Float, ry: Float) {
+                    paint.color = if (lit) tint else Color.parseColor(color)
+                    canvas.drawOval(
+                        android.graphics.RectF(px(cx - rx), py(cy - ry), px(cx + rx), py(cy + ry)),
+                        paint
+                    )
+                }
+                fillPath("#C4504E") {
+                    moveTo(px(4.6f), py(7.4f)); lineTo(px(6.9f), py(20.2f))
+                    lineTo(px(17.1f), py(20.2f)); lineTo(px(19.4f), py(7.4f)); close()
+                }
+                if (!lit) {
+                    fillPath("#F28B82") {
+                        moveTo(px(5.4f), py(8f)); lineTo(px(7.5f), py(19.6f))
+                        lineTo(px(8.6f), py(19.6f)); lineTo(px(6.5f), py(8f)); close()
+                    }
+                    fillPath("#E57373") {
+                        moveTo(px(18.6f), py(8f)); lineTo(px(16.6f), py(19.6f))
+                        lineTo(px(15.7f), py(19.6f)); lineTo(px(17.7f), py(8f)); close()
+                    }
+                }
+                fillPath("#90A4AE") {
+                    moveTo(px(6.9f), py(18.6f)); lineTo(px(17.1f), py(18.6f))
+                    lineTo(px(16.95f), py(20.1f))
+                    quadTo(px(16.8f), py(21.3f), px(15.6f), py(21.3f))
+                    lineTo(px(8.4f), py(21.3f))
+                    quadTo(px(7.2f), py(21.3f), px(7.05f), py(20.1f)); close()
+                }
+                fillOval("#B0BEC5", 12f, 6f, 7.6f, 2.5f)
+                if (!lit) fillOval("#6E2A2C", 12f, 6f, 6.4f, 1.7f)
             }
         }
     }
