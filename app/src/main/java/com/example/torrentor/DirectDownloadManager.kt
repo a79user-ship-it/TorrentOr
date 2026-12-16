@@ -436,6 +436,11 @@ class DirectSettings(private val ctx: Context) {
         get() = p().getBoolean("unlimited", false)
         set(v) { p().edit().putBoolean("unlimited", v).apply() }
 
+    /** The "Stream while downloading" tick of the Add dialog, remembered for the next download. */
+    var lastStream: Boolean
+        get() = p().getBoolean("last_stream", false)
+        set(v) { p().edit().putBoolean("last_stream", v).apply() }
+
     /** Any whole number from 1 up. There is no ceiling. */
     var customConnections: Int
         get() = p().getInt("custom_conn", 8).coerceAtLeast(1)
@@ -3491,6 +3496,7 @@ object DirectWebApi {
     private fun settingsJson(): String {
         val st = DirectDownloadManager.settings
         return "{\"unlimited\":" + st.unlimited +
+            ",\"lastStream\":" + st.lastStream +
             ",\"customConnections\":" + st.customConnections +
             ",\"maxSimultaneous\":" + st.maxSimultaneous +
             ",\"speedLimitKBps\":" + st.speedLimitKBps +
@@ -3551,6 +3557,7 @@ object DirectWebApi {
                     val st = DirectDownloadManager.settings
                     if (m.containsKey("unlimited")) st.unlimited = m.b("unlimited", st.unlimited)
                     if (m.containsKey("customConnections")) st.customConnections = m.l("customConnections", 8L).coerceIn(1L, 100000L).toInt()
+                    if (m.containsKey("lastStream")) st.lastStream = m.b("lastStream", st.lastStream)
                     if (m.containsKey("maxSimultaneous")) st.maxSimultaneous = m.l("maxSimultaneous", 3L).coerceIn(1L, 1000L).toInt()
                     if (m.containsKey("speedLimitKBps")) st.speedLimitKBps = m.l("speedLimitKBps", 0L).coerceIn(0L, 100000000L).toInt()
                     if (m.containsKey("autoRetry")) st.autoRetry = m.b("autoRetry", st.autoRetry)
@@ -5293,15 +5300,27 @@ object DirectDownloadUi {
         val chooser = ConnChooser(activity, st.unlimited, st.customConnections)
         box.addView(chooser.root)
 
-        val streamParts = streamSwitchBox(activity, false)
+        val streamParts = streamSwitchBox(activity, st.lastStream)
         val streamCb = streamParts.second
         val streamHelp = streamParts.third
+        // What the user wants, kept apart from the box itself: a link that cannot stream
+        // un-ticks the box, and the wish comes back when the next link can.
+        var streamWanted = st.lastStream
+        var streamAuto = false
+        streamCb.setOnCheckedChangeListener { _, c ->
+            if (!streamAuto) {
+                streamWanted = c
+                st.lastStream = c   // saved at once, so it stays even if the dialog is cancelled
+            }
+        }
         val slp = android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
         slp.topMargin = dp(activity, 14)
         box.addView(streamParts.first, slp)
         fun streamAvailable(possible: Boolean) {
+            streamAuto = true
             streamCb.isEnabled = possible
-            if (!possible) streamCb.isChecked = false
+            streamCb.isChecked = possible && streamWanted
+            streamAuto = false
             streamHelp.text = if (possible) STREAM_HELP else STREAM_NO_RANGES
         }
 
@@ -5471,6 +5490,7 @@ object DirectDownloadUi {
             // The choice made here is remembered for the next download too.
             st.unlimited = chooser.isUnlimited()
             st.customConnections = custom
+            st.lastStream = streamWanted
             showPicker(
                 activity, url, pr, nameInput.text.toString().trim(), folder,
                 chooser.isUnlimited(), custom, streamCb.isChecked

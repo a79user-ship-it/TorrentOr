@@ -12371,7 +12371,8 @@ function showRefreshToast(text, bad) {
 // Download screens; every call goes to /api/direct/<name>.
 // =====================================================================
 let directItems = [];
-let directSettings = { unlimited: false, customConnections: 8, maxSimultaneous: 3, speedLimitKBps: 0, autoRetry: true, maxRetries: 5, defaultFolder: '', autoResume: true, networkMode: 'follow' };
+let dStreamWanted = false;
+let directSettings = { lastStream: false, unlimited: false, customConnections: 8, maxSimultaneous: 3, speedLimitKBps: 0, autoRetry: true, maxRetries: 5, defaultFolder: '', autoResume: true, networkMode: 'follow' };
 let directDefaultFolder = '';
 let directBusy = false;
 let directDetailsId = null;
@@ -13204,8 +13205,8 @@ function openDirectAdd(url) {
   dAddPrio = 1;
   dAddLinks = [];
   dAddZipReset();
+  dStreamWanted = !!directSettings.lastStream;
   dAddStreamState(true);
-  document.getElementById('dAddStream').checked = false;
   dPrioButtons(document.getElementById('dAddPrio'), 1, function(v) { dAddPrio = v; });
   dAddChooser = dConnChooser(document.getElementById('dAddConn'), directSettings.unlimited, directSettings.customConnections, '', null);
   if (url) dAddProbeSoon();
@@ -13269,9 +13270,18 @@ async function dBatchRefresh() {
 function dAddStreamState(possible) {
   const cb = document.getElementById('dAddStream');
   cb.disabled = !possible;
-  if (!possible) cb.checked = false;
+  // The tick follows what the user wants; a link that cannot stream un-ticks it and it comes back for the next link.
+  cb.checked = possible && dStreamWanted;
   document.getElementById('dAddStreamHelp').textContent = possible ? D_STREAM_HELP : D_STREAM_NO_RANGES;
 }
+
+document.getElementById('dAddStream').addEventListener('change', function() {
+  if (this.disabled) return;
+  dStreamWanted = this.checked;
+  // Saved at once, so it stays even if the panel is closed without pressing Download.
+  directSettings.lastStream = dStreamWanted;
+  dApi('settings', { lastStream: dStreamWanted }).catch(function() {});
+});
 
 function closeDirectAdd() {
   document.getElementById('directAddPanel').style.display = 'none';
@@ -13388,7 +13398,7 @@ async function dAddGo() {
     const d = await dApi('add', body);
     if (!d.ok) { dToast(d.error || 'Could not add the download'); return; }
     // The choice made here is remembered for the next download too.
-    try { await dApi('settings', { unlimited: unl, customConnections: cust }); } catch (e) {}
+    try { await dApi('settings', { unlimited: unl, customConnections: cust, lastStream: dStreamWanted }); } catch (e) {}
     closeDirectAdd();
     document.getElementById('directUrlInput').value = '';
     dToast(d.added > 1 ? d.added + ' downloads added' : 'Download added');
