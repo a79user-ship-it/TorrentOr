@@ -1,0 +1,6 @@
+[submodule "app/src/main/cpp/mediainfolib"]
+	path = app/src/main/cpp/mediainfolib
+	url = https://github.com/MediaArea/MediaInfoLib.git
+[submodule "app/src/main/cpp/zenlib"]
+	path = app/src/main/cpp/zenlib
+	url = https://github.com/MediaArea/ZenLib.git
