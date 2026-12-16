@@ -114,6 +114,17 @@ object TabIcons {
             f("M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z", "#B794F6"),
             f("M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z", "#4CD964")
         ),
+        "resetgreen" to listOf(
+            s("M20.5 15a9 9 0 1 1-2.1-9.4L22 9", "#66BB6A", 2.6f),
+            s("M22 3v6h-6", "#66BB6A", 2.6f)
+        ),
+        "directlink" to listOf(
+            // White edge under the cloud so it shows on light and dark themes.
+            s("M6.5 19.5a4.5 4.5 0 0 1 -0.6 -8.96A6 6 0 0 1 17.5 9.2 5.2 5.2 0 0 1 17 19.5z", "#FFFFFF", 3.2f),
+            f("M6.5 19.5a4.5 4.5 0 0 1 -0.6 -8.96A6 6 0 0 1 17.5 9.2 5.2 5.2 0 0 1 17 19.5z", "#1565C0"),
+            s("M12 10v7.4", "#FFFFFF", 2.4f),
+            s("M8.9 14.4l3.1 3.1 3.1-3.1", "#FFFFFF", 2.4f)
+        ),
         "globe" to listOf(
             s("M2.5 12a9.5 9.5 0 1 0 19 0a9.5 9.5 0 1 0 -19 0z", "#4FA3E8", 1.8f),
             s("M12 2.5c-2.6 2.4-4 5.6-4 9.5s1.4 7.1 4 9.5c2.6-2.4 4-5.6 4-9.5s-1.4-7.1-4-9.5z", "#4FA3E8", 1.8f),
@@ -198,10 +209,10 @@ object TabIcons {
         ),
         // Distinct from "play": a screen with a play button, used only by Stream.
         "stream" to listOf(
-            f("M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z", "#26C6DA"),
+            f("M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z", "#8BC34A"),
             f("M10 7v6l5-3z", "#FFFFFF"),
-            s("M8 21h8", "#26C6DA", 2.6f),
-            s("M12 17v4", "#26C6DA", 2.4f)
+            s("M8 21h8", "#8BC34A", 2.6f),
+            s("M12 17v4", "#8BC34A", 2.4f)
         ),
         "select" to listOf(
             f("M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z", "#66BB6A"),
@@ -847,6 +858,15 @@ object TabIcons {
 
         @Deprecated("Deprecated in Java")
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    /** An icon as a plain picture to put inside a text (not shifted, no gap). Null for an unknown name. */
+    fun spanDrawable(owner: TextView, name: String, sizeDp: Int): Drawable? {
+        val base = ICONS[name] ?: return null
+        val size = (sizeDp * owner.resources.displayMetrics.density).toInt()
+        val d = ColorIconDrawable(base, size, 0, owner, 3)
+        d.setBounds(0, 0, size, size)
+        return d
     }
 
     fun apply(

@@ -455,6 +455,15 @@ class MainActivity : AppCompatActivity() {
                 button.setTextColor(Color.WHITE)
             }
 
+            // The Stream button's text is lime green, like its icon, when
+            // that is readable on this theme's card colour.
+            if (button.text?.toString()?.trim() == "Stream") {
+                val lime = Color.parseColor("#8BC34A")
+                if (androidx.core.graphics.ColorUtils.calculateContrast(lime, cardColor()) >= 3.0) {
+                    button.setTextColor(lime)
+                }
+            }
+
             // Dark text on the bright pressed fill, whatever the normal colour.
             button.setTextColor(pressDarkText(button.currentTextColor))
 
@@ -785,12 +794,34 @@ class MainActivity : AppCompatActivity() {
     private var mainTitleBar: android.view.View? = null
     private var selectionCountView: TextView? = null
 
+    // The Direct download list on the main screen; it has its own selection mode (long-press a Direct card).
+    private var directSelection: DirectDownloadUi.DirectListView? = null
+
     private fun updateSelectionBar() {
         selectionBar?.visibility = if (selectMode) android.view.View.VISIBLE else android.view.View.GONE
         // The title bar and the selection bar share the same spot: the
         // selection bar replaces the title while selecting.
         mainTitleBar?.visibility = if (selectMode) android.view.View.GONE else android.view.View.VISIBLE
-        selectionCountView?.text = "${selectedTorrents.size}"
+        selectionCountView?.text = "${selectedTorrents.size + (directSelection?.selectedCount() ?: 0)}"
+        directSelection?.refreshSelectionUi()
+    }
+
+    // A long-press on a Direct card starts the same selection mode that torrents use.
+    private fun startSelectionOnly() {
+        selectMode = true
+        selectedTorrents.clear()
+        updateSelectionBar()
+        updateTorrentList()
+    }
+
+    // After an action on ticked Direct cards: leave selection mode unless torrents are still ticked.
+    private fun finishDirectSelection() {
+        if (selectedTorrents.isEmpty()) {
+            selectMode = false
+            showMainScreen()
+        } else {
+            updateSelectionBar()
+        }
     }
 
     private val createBackupLauncher =
@@ -821,6 +852,30 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Direct (HTTP/HTTPS) download engine: separate from libtorrent. This
+        // loads the saved direct downloads and resumes them if that is switched on.
+        try {
+            DirectDownloadManager.init(applicationContext)
+        } catch (e: Throwable) {
+            // A problem here must never stop the torrent screen from opening.
+        }
+
+        // Folders for direct downloads are picked with the app's own folder browser.
+        DirectDownloadUi.folderPicker = { start, onPicked -> showFolderPickerDialog(start, onPicked) }
+        DirectDownloadUi.folderWarm = { p -> warmFolderList(p) }
+
+        // The direct download screens use the app's theme colours.
+        DirectDownloadUi.themeProvider = {
+            DirectDownloadUi.DirectTheme(
+                bgColor(),
+                cardColor(),
+                outlineColor(),
+                getSharedPreferences("prefs", MODE_PRIVATE).getString("theme_color", "blue") in setOf(
+                    "red", "black", "purple", "green", "amoled", "rose", "ash", "darkblue", "deepblue"
+                )
+            )
+        }
 
         // Selection mode survives Android closing this screen in the
         // background (switching to other apps for a while): put the ticked
@@ -2011,6 +2066,42 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { pickTorrent.launch("*/*") }
         }
 
+        // Direct HTTP/HTTPS downloads (separate engine, see DirectDownloadManager.kt).
+        val addDirectLink = Button(this).apply {
+            text = "Add Direct Link"
+            setOnClickListener {
+                postDelayed({
+                    if (!isFinishing) DirectDownloadUi.showAddDialog(this@MainActivity, getGlobalSaveFolder())
+                }, 60)
+            }
+        }
+        val directSettingsButton = Button(this).apply {
+            text = "Direct Download Settings"
+            setOnClickListener {
+                // Let the button un-press and redraw first; building the big dialog would keep it lit.
+                postDelayed({
+                    if (!isFinishing) DirectDownloadUi.showSettingsDialog(this@MainActivity, getGlobalSaveFolder())
+                }, 60)
+            }
+        }
+        val directListView = DirectDownloadUi.DirectListView(
+            this,
+            { roundedCardBackground() },
+            {
+                getSharedPreferences("prefs", MODE_PRIVATE).getString("theme_color", "blue") in setOf(
+                    "red", "black", "purple", "green", "amoled", "rose", "ash", "darkblue", "deepblue"
+                )
+            }
+        )
+
+        directListView.filterName = activeFilter
+        directListView.sortName = sortMode
+        directSelection = directListView
+        directListView.modeProvider = { selectMode }
+        directListView.onSelectionChanged = { updateSelectionBar() }
+        directListView.onRequestMode = { startSelectionOnly() }
+        directListView.onActionDone = { finishDirectSelection() }
+
         val searchBox = EditText(this).apply {
             hint = "Search torrents..."
             setHintTextColor(Color.LTGRAY)
@@ -2293,6 +2384,8 @@ class MainActivity : AppCompatActivity() {
                         b.text = if (activeFilter == n) "[$n]" else n
                     }
                     filterTitle.text = "Filter: $activeFilter"
+                    directListView.filterName = activeFilter
+                    directListView.sync()
 
                     val sv = mainScrollView
                     val wantY = if (sv == null) {
@@ -2378,6 +2471,8 @@ class MainActivity : AppCompatActivity() {
         TabIcons.apply(pasteMagnet, "copy")
         TabIcons.applyBoth(addMagnet, "magnet", "hash")
         TabIcons.apply(selectFile, "addfile")
+        TabIcons.apply(addDirectLink, "directlink")
+        TabIcons.apply(directSettingsButton, "checklist")
         TabIcons.apply(pauseAll, "pause")
         TabIcons.apply(resumeAll, "play")
         TabIcons.apply(globalStatistics, "statistics")
@@ -2411,6 +2506,8 @@ class MainActivity : AppCompatActivity() {
         root.addView(pasteMagnet)
         root.addView(addMagnet)
         root.addView(selectFile)
+        root.addView(addDirectLink)
+        root.addView(directSettingsButton)
         root.addView(searchBox)
         root.addView(clearSearch)
         speedGraphPeriodSec = getSharedPreferences("speed_graph", MODE_PRIVATE)
@@ -2500,6 +2597,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(horizontalScrollFor(filterRowOne))
         root.addView(horizontalScrollFor(filterRowTwo))
         root.addView(sortButton)
+        root.addView(directListView)
         root.addView(listLayout)
 
         applyDeepBlueButtons(root)
@@ -2532,23 +2630,52 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
             setBackgroundColor(Color.rgb(13, 71, 161))
-            setPadding(12, 14, 12, 14)
+            setPadding(12, 13, 12, 13)
             elevation = 12f
 
             addView(barItem("\u2715") {
                 selectMode = false
                 selectedTorrents.clear()
                 showMainScreen()
-            })
+            }.also { it.setPadding(22, 30, 22, 30) })
 
+            // Fixed-width count (not stretched), so the icons sit further left.
+            countView.minWidth = 84
             addView(
                 countView,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
             )
 
-            addView(barItem("\u2610") { selectNoneButton.performClick() })
-            addView(barItem("\u2611") { selectAllButton.performClick() })
-            addView(barItem("\uFFFC") { removeSelected.performClick() }.also { v ->
+            // Select All / Select None use the same coloured icons as their buttons.
+            fun coloredBarItem(iconName: String, onClick: () -> Unit) = barItem("\uFFFC", onClick).also { v ->
+                // Narrower side padding than the plain glyph items, so the count, all
+                // the icons and the three dots fit on one bar without being pushed off screen.
+                v.setPadding(18, 30, 18, 30)
+                val icon = TabIcons.inlineDrawable(v, iconName, 30)
+                if (icon != null) {
+                    val sp = android.text.SpannableString("\uFFFC")
+                    sp.setSpan(
+                        CenteredImageSpan(icon), 0, 1,
+                        android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    v.text = sp
+                } else {
+                    v.text = when (iconName) { "selectall" -> "\u2611"; "selectnone" -> "\u2610"; "pause" -> "\u23F8"; else -> "\u25B6" }
+                }
+            }
+            addView(coloredBarItem("selectall") { directListView.selectAll(); selectAllButton.performClick() })
+            addView(coloredBarItem("selectnone") { directListView.selectNone(); selectNoneButton.performClick() })
+            addView(barItem("\uFFFC") {
+                val d = directListView.selectedCount() > 0
+                val t = selectedTorrents.isNotEmpty()
+                if (d && t) directListView.removeSelected(Runnable { removeSelected.performClick() })
+                else if (d) directListView.removeSelected(null)
+                else removeSelected.performClick()
+            }.also { v ->
+                v.setPadding(18, 30, 18, 30)
                 val icon = TabIcons.inlineDrawable(v, "trashred", 30)
                 if (icon != null) {
                     val sp = android.text.SpannableString("\uFFFC")
@@ -2561,25 +2688,55 @@ class MainActivity : AppCompatActivity() {
             })
             // A clear gap between the play icon and the three dots.
             addView(
-                barItem("\u25B6") { resumeSelected.performClick() },
+                coloredBarItem("play") {
+                    val d = directListView.selectedCount() > 0
+                    if (d) directListView.resumeSelected()
+                    if (!d || selectedTorrents.isNotEmpty()) resumeSelected.performClick()
+                },
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
                     LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { marginEnd = (18 * resources.displayMetrics.density).toInt() }
+                ).apply { marginEnd = (6 * resources.displayMetrics.density).toInt() }
             )
 
+            addView(coloredBarItem("pause") {
+                val d = directListView.selectedCount() > 0
+                if (d) directListView.pauseSelected()
+                if (!d || selectedTorrents.isNotEmpty()) pauseSelected.performClick()
+            })
+            // Flexible gap: the icons stay on the left, the three dots on the right.
+            addView(android.view.View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
             val menuAnchor = barItem("\u22EE") {}
             // Shift the three dots a little to the LEFT of the original spot:
             // more padding on the right pushes the dots left and widens the tap area.
-            menuAnchor.setPadding(0, 30, 111, 30)
+            menuAnchor.setPadding(0, 30, 150, 30)
             menuAnchor.setOnClickListener {
+                if (directListView.selectedCount() > 0 && selectedTorrents.isEmpty()) {
+                    showIconMenu(
+                        menuAnchor,
+                        listOf(
+                            IconMenuItem("Cancel downloads", "selectnone", true) { directListView.cancelSelected() },
+                            IconMenuItem("Share link", "share", true) { directListView.shareSelectedLinks() },
+                            IconMenuItem(
+                                "Move...", "move", true,
+                                listOf(
+                                    IconMenuItem("to Top", "totop", directListView.canMove("top")) { directListView.moveSelected("top") },
+                                    IconMenuItem("Up", "up", directListView.canMove("up")) { directListView.moveSelected("up") },
+                                    IconMenuItem("Down", "down", directListView.canMove("down")) { directListView.moveSelected("down") },
+                                    IconMenuItem("to Bottom", "tobottom", directListView.canMove("bottom")) { directListView.moveSelected("bottom") }
+                                )
+                            ) {}
+                        )
+                    )
+                    return@setOnClickListener
+                }
                 showIconMenu(
                     menuAnchor,
                     listOf(
-                        IconMenuItem("Pause", "pause", true) { pauseSelected.performClick() },
                         IconMenuItem("Force Recheck", "recheck", true) { forceRecheckSelected.performClick() },
                         IconMenuItem("Reannounce", "reannounce", true) { forceReannounceSelected.performClick() },
                         IconMenuItem("Share Magnet Link", "share", true) { shareSelectedMagnets() },
+                        IconMenuItem("Share All Links", "share", directListView.selectedCount() > 0) { shareAllSelectedLinks(directListView.selectedLinks()) },
                         IconMenuItem("Open destination folder", "folder", true) { openSelectedDestinationFolder() },
                         // "Move..." opens a second small menu with the four moves.
                         IconMenuItem(
@@ -7310,6 +7467,22 @@ class MainActivity : AppCompatActivity() {
     // device storage (TorrentOr already holds MANAGE_EXTERNAL_STORAGE) and
     // create new folders; it never deletes, renames or moves anything by
     // itself - the caller decides what onPicked does with the chosen path.
+    // Folder lists seen before, so the folder picker can show them at once (main thread only).
+    private val folderListCache = HashMap<String, List<File>>()
+
+    /** Lists a folder in the background ahead of time so the folder picker opens instantly. */
+    private fun warmFolderList(path: String) {
+        Thread {
+            try {
+                val d = File(path)
+                val dir = if (d.absolutePath != "/" && d.absolutePath != "/storage" && d.isDirectory && d.canRead()) d else File("/storage/emulated/0")
+                val l = dir.listFiles { f -> f.isDirectory }?.sortedBy { it.name.lowercase() } ?: emptyList()
+                runOnUiThread { folderListCache[dir.absolutePath] = l }
+            } catch (_: Throwable) {
+            }
+        }.start()
+    }
+
     private fun showFolderPickerDialog(startPath: String, onPicked: (String) -> Unit) {
         // Android does not let apps list "/" or "/storage", so a picker that
         // starts there would show no folders at all and could never leave.
@@ -7442,18 +7615,36 @@ class MainActivity : AppCompatActivity() {
                     text = "Loading…"
                     setPadding(0, 8, 0, 8)
                 }
-                folderListLayout.addView(loading)
-                Thread {
-                    val subFolders = try {
-                        dirToList.listFiles { f -> f.isDirectory }
-                            ?.sortedBy { it.name.lowercase() }
-                            ?: emptyList()
-                    } catch (_: Throwable) {
-                        emptyList()
+                // Folders seen before are shown at once; the fresh listing then replaces them if it differs.
+                val cachedList = folderListCache[dirToList.absolutePath]
+                val showedCache = cachedList != null
+                var shown: List<File> = emptyList()
+                lateinit var showFolders: (List<File>) -> Unit
+                if (showedCache) {
+                    Handler(Looper.getMainLooper()).post {
+                        if (myToken == listToken && !isFinishing) showFolders(cachedList!!)
                     }
-                    runOnUiThread {
-                        if (myToken != listToken || isFinishing) return@runOnUiThread
-                        folderListLayout.removeView(loading)
+                } else {
+                    folderListLayout.addView(loading)
+                }
+                showFolders = { subFolders ->
+                        shown = subFolders
+                        folderListLayout.removeAllViews()
+                        val parent2 = dirToList.parentFile
+                        if (parent2 != null) {
+                            val upRow2 = Button(this).apply {
+                                text = "Up"
+                                TabIcons.apply(this, "arrowupb", 22, 8)
+                                styleBlue(this)
+                                setOnClickListener {
+                                    backStack.add(currentDir)
+                                    forwardStack.clear()
+                                    currentDir = parent2
+                                    refreshContents()
+                                }
+                            }
+                            folderListLayout.addView(upRow2)
+                        }
                         if (subFolders.isEmpty()) {
                             folderListLayout.addView(TextView(this).apply {
                                 text = "No subfolders here"
@@ -7473,6 +7664,19 @@ class MainActivity : AppCompatActivity() {
                             }
                             folderListLayout.addView(row)
                         }
+                }
+                Thread {
+                    val fresh = try {
+                        dirToList.listFiles { f -> f.isDirectory }
+                            ?.sortedBy { it.name.lowercase() }
+                            ?: emptyList()
+                    } catch (_: Throwable) {
+                        emptyList()
+                    }
+                    runOnUiThread {
+                        folderListCache[dirToList.absolutePath] = fresh
+                        if (myToken != listToken || isFinishing) return@runOnUiThread
+                        if (!showedCache || shown.map { it.name } != fresh.map { it.name }) showFolders(fresh)
                     }
                 }.start()
             } catch (e: Throwable) {
@@ -14627,7 +14831,15 @@ class MainActivity : AppCompatActivity() {
         val stalledKey = " \u2022 Stalled"
         val missing = line.contains(missingKey)
         val stalledAt = line.indexOf(stalledKey)
-        if (!missing && stalledAt < 0) return line
+        // The state word (Downloading, Seeding, Paused, Completed, Stalled ...) is the first part after " \u2022 ".
+        val stateKey = " \u2022 "
+        val stateStart = line.indexOf(stateKey).let { if (it < 0) -1 else it + 3 }
+        var stateEnd = if (stateStart < 0) -1 else line.indexOf(stateKey, stateStart)
+        if (stateStart >= 0 && stateEnd < 0) {
+            stateEnd = line.indexOf('\n', stateStart)
+            if (stateEnd < 0) stateEnd = line.length
+        }
+        if (!missing && stateStart < 0) return line
 
         val hint = "Files were deleted or moved. Try Force Recheck."
         val prefix = if (missing) "\uFFFC  " else ""
@@ -14652,11 +14864,11 @@ class MainActivity : AppCompatActivity() {
                 hintStart, plain.length,
                 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
-        } else {
-            val at = stalledAt + prefix.length + 3
+        } else if (stateStart >= 0 && stateEnd > stateStart) {
+            // Every state is shown in amber.
             out.setSpan(
                 android.text.style.ForegroundColorSpan(Color.parseColor("#FFC107")),
-                at, at + "Stalled".length,
+                stateStart + prefix.length, stateEnd + prefix.length,
                 android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             )
         }
@@ -17397,6 +17609,35 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Torrents and direct downloads are both ticked: one message with every
+    // magnet link and every download link.
+    private fun shareAllSelectedLinks(directLinks: List<String>) {
+        val links = mutableListOf<String>()
+        var skipped = 0
+        for (index in selectedTorrents.sorted()) {
+            val magnet = try { TorrentNative.getTorrentMagnet(index) } catch (_: Throwable) { "" }
+            if (magnet.startsWith("magnet:")) links.add(magnet) else skipped++
+        }
+        links.addAll(directLinks)
+        val list = links.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (list.isEmpty()) {
+            Toast.makeText(this, "No links ready yet", Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (skipped > 0) {
+            Toast.makeText(this, "${list.size} shared, $skipped not ready", Toast.LENGTH_SHORT).show()
+        }
+        val send = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_TEXT, list.joinToString("\n"))
+        }
+        try {
+            startActivity(Intent.createChooser(send, "Share links"))
+        } catch (_: Throwable) {
+            Toast.makeText(this, "Could not open the share menu", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // A dark popup menu whose rows each have a coloured icon (the stock
     // PopupMenu cannot show icons). A row with enabled = false is dimmed and
     // does nothing.
@@ -18476,7 +18717,10 @@ private object DialogIcons {
         "cancel", "close" -> listOf("selectnone")
         "later" -> listOf("clockalert")
         "remove", "delete", "remove torrent only", "delete torrent only", "clear all" -> listOf("trashred")
-        "remove + files", "delete + files" -> listOf("trashred", "folder")
+        "remove download only", "delete download only", "remove downloads only", "delete downloads only" -> listOf("trashred")
+        "remove + files", "delete + files", "remove + file", "delete + file" -> listOf("trashred", "folder")
+        "cancel download", "cancel downloads" -> listOf("selectnone")
+        "keep downloading" -> listOf("check")
         "ok", "done", "continue", "apply", "use this folder", "turn on" -> listOf("check")
         "stream anyway" -> listOf("stream")
         "add", "add all", "create" -> listOf("plus")
@@ -18516,7 +18760,7 @@ private object DialogIcons {
     }
 }
 
-private class IconDialogBuilder(context: android.content.Context) :
+internal class IconDialogBuilder(context: android.content.Context) :
     AlertDialog.Builder(context) {
 
     private var positiveListener: android.content.DialogInterface.OnClickListener? = null
@@ -18985,7 +19229,7 @@ private class BigTickDrawable(
 
 // Plain white icons for the Torrent details bar (pause, play, trash). They
 // repaint dark while their button is pressed or lit, on the cyan circle.
-private class BarIconDrawable(var kind: String) : android.graphics.drawable.Drawable() {
+internal class BarIconDrawable(var kind: String) : android.graphics.drawable.Drawable() {
     private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
     private var tint = Color.WHITE
     // True while pressed/activated: the coloured icons turn into a dark
@@ -18997,7 +19241,9 @@ private class BarIconDrawable(var kind: String) : android.graphics.drawable.Draw
     override fun onStateChange(state: IntArray): Boolean {
         val isLit = state.contains(android.R.attr.state_pressed) ||
             state.contains(android.R.attr.state_activated)
-        val c = if (isLit && kind != "back") Color.parseColor("#00152E") else Color.WHITE
+        // The icons keep their own colours (red bin, yellow pause, green play) while pressed;
+        // the light-blue circle behind them is the only press feedback.
+        val c = Color.WHITE
         if (c == tint) return false
         tint = c
         invalidateSelf()

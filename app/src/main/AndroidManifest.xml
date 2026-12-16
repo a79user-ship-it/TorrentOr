@@ -71,6 +71,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:requestLegacyExternalStorage="true"
+        android:usesCleartextTraffic="true"
         android:supportsRtl="true"
         android:theme="@style/Theme.TorrentOr">
 
@@ -118,6 +119,12 @@
 
         <service
             android:name=".TorrentService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
+        <!-- Direct HTTP/HTTPS downloads (DirectDownloadManager.kt). -->
+        <service
+            android:name=".DirectDownloadService"
             android:exported="false"
             android:foregroundServiceType="dataSync" />
 

@@ -619,6 +619,21 @@ object WebUiServer {
                 method == "POST" && path == "/api/create_folder" ->
                     handleCreateFolder(context, String(bodyBytes, StandardCharsets.UTF_8), output)
 
+                // Feature: direct (HTTP/HTTPS) downloads. All the logic is in
+                // DirectWebApi (DirectDownloadManager.kt), the same engine the
+                // app's Direct Download screens use; this only forwards.
+                method == "GET" && path == "/api/direct/file" ->
+                    handleDirectFile(context, parseQueryParam(query, "id"), headers["range"], output)
+
+                method == "GET" && path == "/api/direct/stream" ->
+                    handleDirectStream(context, parseQueryParam(query, "id"), headers["range"], output)
+
+                path.startsWith("/api/direct/") && (method == "GET" || method == "POST") ->
+                    handleDirectApi(
+                        context, method, path.removePrefix("/api/direct/"),
+                        parseQueryParam(query, "id"), String(bodyBytes, StandardCharsets.UTF_8), output
+                    )
+
                 method == "POST" && path == "/api/add" ->
                     handleAdd(context, String(bodyBytes, StandardCharsets.UTF_8), output)
 
@@ -4197,6 +4212,109 @@ object WebUiServer {
         output.flush()
     }
 
+    private fun handleDirectApi(
+        context: Context,
+        method: String,
+        name: String,
+        id: String?,
+        body: String,
+        output: OutputStream
+    ) {
+        DirectDownloadManager.init(context.applicationContext)
+        val result = DirectWebApi.handle(method, name, id, body, getGlobalSaveFolder(context))
+        if (result == null) sendNotFound(output) else sendJson(output, result)
+    }
+
+    // A direct download that is streamed while it downloads (or is finished), for the browser's own player.
+    private fun handleDirectStream(context: Context, id: String?, rangeHeader: String?, output: OutputStream) {
+        DirectDownloadManager.init(context.applicationContext)
+        val item = DirectDownloadManager.find(id ?: "")
+        if (item == null || (item.status != DirectStatus.COMPLETED && !item.stream)) {
+            sendJson(output, "{\"ok\":false,\"error\":\"streaming is not on for this download\"}", status = "404 Not Found")
+            return
+        }
+        try {
+            DirectStream.serve(item, "GET", rangeHeader, output)
+        } catch (e: Exception) {
+            // The browser closed the connection (seeking does that).
+        }
+    }
+
+    // A finished direct download, sent to the browser (with Range support).
+    // Only the file of a COMPLETED direct download in the list can be fetched.
+    private fun handleDirectFile(context: Context, id: String?, rangeHeader: String?, output: OutputStream) {
+        DirectDownloadManager.init(context.applicationContext)
+        val item = DirectDownloadManager.find(id ?: "")
+        if (item == null || item.status != DirectStatus.COMPLETED) {
+            sendJson(output, "{\"ok\":false,\"error\":\"file not downloaded yet\"}", status = "404 Not Found")
+            return
+        }
+        val file = File(item.folder, item.fileName)
+        if (!file.isFile) {
+            sendJson(output, "{\"ok\":false,\"error\":\"the file is no longer on the device\"}", status = "404 Not Found")
+            return
+        }
+
+        val totalLength = file.length()
+        var start = 0L
+        var end = totalLength - 1
+        var partial = false
+
+        if (!rangeHeader.isNullOrBlank() && rangeHeader.startsWith("bytes=")) {
+            val rangeParts = rangeHeader.removePrefix("bytes=").split("-", limit = 2)
+            val rangeStart = rangeParts.getOrNull(0)?.toLongOrNull()
+            val rangeEnd = rangeParts.getOrNull(1)?.toLongOrNull()
+            if (rangeStart != null) {
+                start = rangeStart
+                end = rangeEnd ?: (totalLength - 1)
+                partial = true
+            } else if (rangeEnd != null) {
+                start = (totalLength - rangeEnd).coerceAtLeast(0)
+                end = totalLength - 1
+                partial = true
+            }
+        }
+        if (end > totalLength - 1) end = totalLength - 1
+        if (start < 0) start = 0
+
+        if (totalLength > 0 && start > end) {
+            val header = "HTTP/1.1 416 Range Not Satisfiable\r\n" +
+                    "Content-Range: bytes */$totalLength\r\n" +
+                    "Connection: close\r\n\r\n"
+            output.write(header.toByteArray(StandardCharsets.UTF_8))
+            output.flush()
+            return
+        }
+
+        val length = if (totalLength == 0L) 0L else end - start + 1
+        val safeFileName = file.name.replace("\"", "'")
+        val h = StringBuilder()
+        h.append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
+        h.append("Content-Type: ${guessContentType(file.name)}\r\n")
+        h.append("Accept-Ranges: bytes\r\n")
+        h.append("Content-Disposition: attachment; filename=\"$safeFileName\"\r\n")
+        h.append("Content-Length: $length\r\n")
+        if (partial) h.append("Content-Range: bytes $start-$end/$totalLength\r\n")
+        h.append("Connection: close\r\n\r\n")
+        output.write(h.toString().toByteArray(StandardCharsets.UTF_8))
+
+        if (length > 0) {
+            RandomAccessFile(file, "r").use { raf ->
+                raf.seek(start)
+                val buffer = ByteArray(65536)
+                var remaining = length
+                while (remaining > 0) {
+                    val toRead = if (remaining < buffer.size) remaining.toInt() else buffer.size
+                    val n = raf.read(buffer, 0, toRead)
+                    if (n == -1) break
+                    output.write(buffer, 0, n)
+                    remaining -= n
+                }
+            }
+        }
+        output.flush()
+    }
+
     private fun guessContentType(name: String): String {
         return when (name.substringAfterLast('.', "").lowercase()) {
             "mp4", "m4v" -> "video/mp4"
@@ -4701,6 +4819,11 @@ object WebUiServer {
   .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
   .actions button { padding: 8px 12px; font-size: 13px; }
   .empty { color: var(--text-dim); padding: 32px 0; text-align: center; }
+  .dTags { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .dTag { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 8px; font-size: 12px; font-weight: 700; color: #fff; background: #1A1E27; border: 1px solid var(--border-strong); }
+  .dTagBlue { background: #1450B8; border-color: #1450B8; }
+  .dTag svg { width: 16px; height: 16px; margin: 0; }
+  .dPieces i { display: block; aspect-ratio: 1 / 1; }
   .status { font-size: 12px; color: var(--text-dim); margin-top: 24px; text-align: center; }
   #uploadPanel { display: none; z-index: 40; }
   /* File-selection panel: Select All / Select None stay at the top, the
@@ -4920,6 +5043,13 @@ object WebUiServer {
   .rssHead .rssTxt .name { margin-bottom: 2px; }
   .rssHead .rssTxt .meta { margin-bottom: 0; }
 
+
+details.dSec { border: 1px solid rgba(255,255,255,0.18); border-radius: 10px; margin: 12px 0; padding: 0 12px 10px; }
+details.dSec > summary { cursor: pointer; font-weight: bold; padding: 12px 0; display: flex; justify-content: space-between; gap: 10px; list-style: none; }
+details.dSec > summary::-webkit-details-marker { display: none; }
+details.dSec > summary > span:first-child::before { content: '\25B6\00a0\00a0'; font-size: 12px; }
+details.dSec[open] > summary > span:first-child::before { content: '\25BC\00a0\00a0'; }
+details.dSec > summary .dSecSum { color: #FFC107; font-weight: normal; font-size: 12px; text-align: right; }
 </style>
 </head>
 <body>
@@ -4940,12 +5070,14 @@ object WebUiServer {
     <button class="secondary selBarBtn" id="selMoreBtn" aria-label="More actions" title="More actions">&#8943;</button>
     <button class="secondary selBarBtn selTxt" data-icon="selectall" onclick="selectAllVisibleTorrents()">Select All</button>
     <button class="secondary selBarBtn selTxt" data-icon="selectnone" onclick="selectNoneTorrents()">Select None</button>
-    <button class="secondary selBarBtn selIco" data-icon="pause" aria-label="Pause selected" title="Pause selected" onclick="batchAction('pause')"></button>
     <button class="secondary selBarBtn selIco" data-icon="play" aria-label="Resume selected" title="Resume selected" onclick="batchAction('resume')"></button>
+    <button class="secondary selBarBtn selIco" data-icon="pause" aria-label="Pause selected" title="Pause selected" onclick="batchAction('pause')"></button>
     <div id="selMoreMenu">
       <button class="secondary" data-icon="recheck" onclick="batchAction('recheck')">Force Recheck Selected</button>
       <button class="secondary" data-icon="reannounce" onclick="batchAction('reannounce')">Force Reannounce Selected</button>
       <button class="secondary" data-icon="share" onclick="shareSelectedMagnets()">Share Magnet Link</button>
+      <button class="secondary" data-icon="share" onclick="shareSelectedDirectLinks()">Share Direct Link</button>
+      <button class="secondary" id="selShareAllBtn" data-icon="share" onclick="shareAllSelectedLinks()" style="display:none;">Share All Links</button>
       <button class="secondary" id="selMoveBtn" data-icon="move">Move</button>
       <button class="danger" data-icon="trashred" onclick="batchRemove(false)">Remove Selected</button>
       <button class="danger" data-icon="trashred" onclick="batchRemove(true)">Remove Selected + Files</button>
@@ -5153,6 +5285,24 @@ object WebUiServer {
     </div>
   </div>
 
+  <!-- Feature: direct (HTTP / HTTPS) downloads, same engine as the app's
+       Direct Download screens. -->
+  <div class="card" id="directBox">
+    <div class="name">Direct download (HTTP / HTTPS)</div>
+    <div class="row">
+      <div style="position:relative;flex:1;min-width:200px;display:flex;">
+        <input type="text" id="directUrlInput" placeholder="Paste a direct link (https://...)" autocomplete="off" autocapitalize="off" spellcheck="false" style="padding-right:38px;">
+        <button type="button" id="directUrlClearBtn" title="Clear" style="display:none;position:absolute;right:6px;top:50%;transform:translateY(-50%);padding:2px 9px;background:none;border:0;box-shadow:none;min-width:0;font-size:20px;font-weight:bold;line-height:1;color:#FF1744;">&times;</button>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="directAddBtn">Add Direct Link</button>
+      <button class="secondary" id="directPasteBtn">Paste from Clipboard</button>
+      <button class="secondary" id="directSettingsBtn">Direct Download Settings</button>
+    </div>
+    <div class="meta" id="directMsg" style="margin-top:8px;min-height:1px;"></div>
+  </div>
+
   <!-- Feature: search/filter/sort the torrents already in TorrentOr -
        same idea as the app's own search box + Filter row + Sort button
        on the main screen (searchQuery/activeFilter/sortMode), applied
@@ -5170,6 +5320,7 @@ object WebUiServer {
     <button class="secondary" data-filter="Paused" onclick="setActiveFilter('Paused')">Paused</button>
     <button class="secondary" data-filter="Stalled" onclick="setActiveFilter('Stalled')">Stalled</button>
     <button class="secondary" data-filter="Completed" onclick="setActiveFilter('Completed')">Completed</button>
+    <button class="secondary" data-filter="Direct" onclick="setActiveFilter('Direct')">Direct</button>
   </div>
   <div class="row">
     <span id="sortModeIcon" class="rowIcon"></span>
@@ -5362,6 +5513,148 @@ object WebUiServer {
     </div>
   </div>
 
+  <div class="overlayPanel" id="directAddPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name">Add Direct Link</div>
+      <button class="secondary" onclick="closeDirectAdd()">Close</button>
+    </div>
+    <div class="meta">Link</div>
+    <div class="row"><input type="text" id="dAddUrl" placeholder="https://..." autocomplete="off" autocapitalize="off" spellcheck="false"></div>
+    <div class="meta" id="dAddStatus" style="min-height:18px;"></div>
+    <div class="actions" style="margin:6px 0;"><button class="secondary" id="dAddManyBtn">Add many links</button></div>
+    <div class="actions" id="dAddZipRow" style="display:none;margin:6px 0;"><button id="dAddZipBtn" style="background:#2E7D32;border-color:#66BB6A;color:#fff;">Choose files inside the ZIP</button></div>
+    <div id="dAddZipBox" style="display:none;"></div>
+    <div id="dAddPageBox" style="display:none;"></div>
+    <div id="dAddFileBox">
+      <div class="meta">File name</div>
+      <div class="row"><input type="text" id="dAddName" placeholder="(from the link)"></div>
+      <div class="meta">Size: <b id="dAddSize" style="color:var(--text);">-</b></div>
+    </div>
+    <div class="meta" style="margin-top:12px;">Save location</div>
+    <div class="row">
+      <input type="text" id="dAddFolder" readonly style="cursor:pointer;">
+      <button class="secondary" id="dAddFolderBtn">Choose</button>
+    </div>
+    <div class="meta">Connections per file</div>
+    <div id="dAddConn"></div>
+    <div id="dAddOptsBox">
+    <label class="meta" style="display:block;margin:14px 0 4px;color:var(--text);font-weight:bold;"><input type="checkbox" id="dAddStream"> Stream while downloading</label>
+    <div class="meta" id="dAddStreamHelp"></div>
+    <div class="meta" style="margin-top:12px;">Priority</div>
+    <div class="actions" id="dAddPrio"></div>
+    </div>
+    <div class="actions" style="margin-top:18px;">
+      <button id="dAddGoBtn">Download</button>
+      <button class="secondary" onclick="closeDirectAdd()">Cancel</button>
+    </div>
+  </div>
+
+  <div class="overlayPanel" id="directBatchPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name">Add many links</div>
+      <button class="secondary" onclick="closeDirectBatch()">Close</button>
+    </div>
+    <div class="meta">Paste links (one per line) or a pattern</div>
+    <div class="row"><textarea id="dBatchText" rows="6" placeholder="https://site.com/photo[01-30].jpg" autocapitalize="off" spellcheck="false" style="width:100%;box-sizing:border-box;"></textarea></div>
+    <div class="meta" style="font-size:11px;">[01-30] counts from 01 to 30 (the zeros are kept). [a-e] counts through letters. Up to 2000 links.</div>
+    <div class="meta" id="dBatchFound" style="font-weight:bold;margin-top:8px;"></div>
+    <div id="dBatchNames" style="white-space:pre-wrap;font-size:13px;"></div>
+    <div class="meta" id="dBatchNotes" style="color:#FFC107;white-space:pre-wrap;"></div>
+    <div class="meta" style="margin-top:12px;">Save location</div>
+    <div class="row">
+      <input type="text" id="dBatchFolder" readonly style="cursor:pointer;">
+      <button class="secondary" id="dBatchFolderBtn">Choose</button>
+    </div>
+    <div class="meta">Connections per file</div>
+    <div id="dBatchConn"></div>
+    <label class="meta" style="display:block;margin:12px 0;"><input type="checkbox" id="dBatchStart" checked> Start them all now</label>
+    <div class="actions" style="margin-top:12px;">
+      <button id="dBatchGo">Add 0 downloads</button>
+      <button class="secondary" onclick="closeDirectBatch()">Cancel</button>
+    </div>
+  </div>
+
+  <div class="overlayPanel" id="directPlayPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name" id="dPlayName" style="word-break:break-all;"></div>
+      <button class="secondary" onclick="closeDirectPlay()">Close</button>
+    </div>
+    <div id="dPlayHost"></div>
+    <div class="meta" id="dPlayNote" style="margin-top:10px;"></div>
+    <div class="actions">
+      <button class="secondary" id="dPlayCopy">Copy stream link (for VLC)</button>
+    </div>
+  </div>
+
+  <div class="overlayPanel" id="directSettingsPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name">Direct Download Settings</div>
+      <button class="secondary" onclick="closeDirectSettings()">Close</button>
+    </div>
+    <div class="meta">Connections per file</div>
+    <div id="dSetConn"></div>
+    <div class="meta" style="margin-top:14px;">Maximum simultaneous downloads</div>
+    <div class="row"><input type="number" id="dSetMaxSim" min="1"></div>
+    <div class="meta">Speed limit for all direct downloads together, in KB/s (0 = no limit)</div>
+    <div class="row"><input type="number" id="dSetSpeed" min="0"></div>
+    <label class="meta" style="display:block;margin:10px 0;"><input type="checkbox" id="dSetAutoRetry"> Retry automatically when a connection fails</label>
+    <div class="meta">Maximum retries</div>
+    <div class="row"><input type="number" id="dSetMaxRetries" min="1"></div>
+    <label class="meta" style="display:block;margin:10px 0;"><input type="checkbox" id="dSetAutoResume"> Resume unfinished downloads when the app starts</label>
+    <div class="meta" style="margin-top:12px;">Notifications</div>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetNStarted"> Download started</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetNDone"> Download completed</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetNFailed"> Download failed</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetNSound"> Play sound for alerts</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetNSilent"> Silent mode (no sound or vibration for any alert)</label>
+    <div class="meta" style="font-size:11px;">The live progress notification is always silent. Each download can also switch its own "finished" notification off in its General tab.</div>
+    <div class="meta" style="margin-top:12px;">Checksum for new downloads</div>
+    <div class="row"><select id="dSetCs">
+      <option value="">Off</option>
+      <option value="MD5">MD5</option>
+      <option value="SHA-1">SHA-1</option>
+      <option value="SHA-256">SHA-256</option>
+    </select></div>
+    <div class="meta" style="font-size:11px;">The checksum is calculated when a download finishes. To compare it with the website's value, paste that value in the download's Checksum section.</div>
+    <div class="meta" style="margin-top:12px;">When a new download finishes</div>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetFinNotify"> Show a notification</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetFinOpen"> Open the file</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetFinUnzip"> Unzip it here (ZIP files)</label>
+    <label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dSetFinDel"> Delete the .zip after unzipping</label>
+    <div class="meta">Download over</div>
+    <div class="row"><select id="dSetNet">
+      <option value="follow">Same as the Connection screen</option>
+      <option value="both">Wi-Fi and mobile data</option>
+      <option value="wifi_only">Wi-Fi only</option>
+      <option value="mobile_only">Mobile data only</option>
+    </select></div>
+    <div class="meta" style="font-size:11px;">When the phone is on a network that is not allowed, running downloads wait ("Paused - waiting for Wi-Fi") and carry on by themselves when it is back.</div>
+    <div class="meta">Default download folder</div>
+    <div class="row">
+      <input type="text" id="dSetFolder" readonly style="cursor:pointer;">
+      <button class="secondary" id="dSetFolderBtn">Choose</button>
+    </div>
+    <div class="actions"><button class="secondary" id="dSetFolderClear">Use the app's normal folder</button></div>
+    <div class="actions" style="margin-top:18px;">
+      <button id="dSetSaveBtn">Save settings</button>
+      <button class="secondary" onclick="closeDirectSettings()">Close</button>
+    </div>
+    <div class="meta" id="dSetMsg" style="margin-top:10px;min-height:18px;color:#4FD1C5;"></div>
+  </div>
+
+  <div class="overlayPanel" id="directDetailsPanel" style="display:none;">
+    <div class="overlayHeader">
+      <div class="name">Direct Download</div>
+      <span id="dHdrAct" style="display:flex;gap:8px;margin-left:auto;margin-right:8px;"></span>
+      <button class="secondary" onclick="closeDirectDetails()">Close</button>
+    </div>
+    <div id="dDetHead"></div>
+    <div id="dDetTabs" style="margin:12px 0;display:grid;grid-template-columns:repeat(3,1fr);gap:6px;padding:6px;border-radius:20px;background:rgba(0,0,0,0.2);"></div>
+    <div id="dDetBody"></div>
+  </div>
+
+  <div id="directList"></div>
+
   <div id="list"></div>
 
   <!-- Deliberately OUTSIDE #list: #list is fully rebuilt by render()
@@ -5373,7 +5666,7 @@ object WebUiServer {
   <div class="status" id="statusLine"><span class="metaSpin"></span>Loading...</div>
 
 <script>
-const ICONS = {"library":[["M2.91 1.391h7.272a0.909 0.909 0 0 1 0.909 0.909v5.454a0.909 0.909 0 0 1 -0.909 0.909h-7.272a0.909 0.909 0 0 1 -0.909 -0.909v-5.454a0.909 0.909 0 0 1 0.909 -0.909z","#26C6DA",null,0],["M3.819 2.3h5.454v5.454h-5.454z","#E0F7FA",null,0],["M2.546 2.027h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 2.027h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 3.663h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 3.663h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 5.3h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 5.3h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 6.936h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 6.936h0.727v0.727h-0.727z","#E0F7FA",null,0],["M5.864 3.482v3.091l2.5 -1.545z","#26C6DA",null,0],["M16.09 7.754V1.845l4.545 -0.909v5.909",null,"#FFB300",1.091],["M13.591 7.754a1.273 1.273 0 1 0 2.545 0a1.273 1.273 0 1 0 -2.545 0z","#FFB300",null,0],["M18.136 6.845a1.273 1.273 0 1 0 2.545 0a1.273 1.273 0 1 0 -2.545 0z","#FFB300",null,0],["M7.5 21.134V12.1A0.7 0.7 0 0 1 8.2 11.4H9.4A0.7 0.7 0 0 1 10.1 12.1V21.134z","#EF5350",null,0],["M10.7 21.134V10.799999999999999A0.7 0.7 0 0 1 11.399999999999999 10.1H12.6A0.7 0.7 0 0 1 13.299999999999999 10.799999999999999V21.134z","#42A5F5",null,0],["M13.9 21.134V12.1A0.7 0.7 0 0 1 14.6 11.4H15.8A0.7 0.7 0 0 1 16.5 12.1V21.134z","#66BB6A",null,0],["M8.0 14.2h1.6",null,"#FFFFFF",0.789],["M11.2 12.9h1.6",null,"#FFFFFF",0.789],["M14.4 14.2h1.6",null,"#FFFFFF",0.789],["M4.764 21.98h14.473",null,"#FFCA28",1.127]],"books":[["M2 2h8a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-8a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1z","#26C6DA",null,0],["M3 3h6v6H3z","#E0F7FA",null,0],["M1.6 2.7h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 2.7h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 4.5h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 4.5h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 6.3h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 6.3h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 8.1h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 8.1h0.8v0.8h-0.8z","#E0F7FA",null,0],["M5.25 4.3v3.4l2.75-1.7z","#26C6DA",null,0],["M16.5 9V2.5l5-1V8",null,"#AB47BC",1.2],["M13.75 9a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z","#AB47BC",null,0],["M18.75 8a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z","#AB47BC",null,0],["M7.75 16.25a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#EF5350",null,0],["M11 15a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#42A5F5",null,0],["M14.25 16.75a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#66BB6A",null,0],["M8.5 16.75h1.6",null,"#FFFFFF",0.7],["M11.65 15.5h1.6",null,"#FFFFFF",0.7],["M14.9 17.25h1.6",null,"#FFFFFF",0.7],["M7 22.75h10",null,"#FFCA28",1]],"phone":[["M8.5 1.2h7a2.3 2.3 0 0 1 2.3 2.3v17a2.3 2.3 0 0 1 -2.3 2.3h-7a2.3 2.3 0 0 1 -2.3 -2.3v-17a2.3 2.3 0 0 1 2.3 -2.3z","#757575",null,0],["M8.5 2.8h7a1.5 1.5 0 0 1 1.5 1.5v15.4a1.5 1.5 0 0 1 -1.5 1.5h-7a1.5 1.5 0 0 1 -1.5 -1.5v-15.4a1.5 1.5 0 0 1 1.5 -1.5z","#000000",null,0],["M10.4 2.1h3.2",null,"#424242",0.5],["M7.9 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#E6C07B",null,0],["M10.35 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#FFB300",null,0],["M12.8 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#F48FB1",null,0],["M15.25 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M7.9 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#26C6A6",null,0],["M10.35 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#81D4FA",null,0],["M12.8 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#FFB300",null,0],["M15.25 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#E6C07B",null,0],["M7.9 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#FFB300",null,0],["M10.35 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#F48FB1",null,0],["M12.8 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#26C6A6",null,0],["M15.25 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M7.9 12h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M10.35 12h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#81D4FA",null,0],["M7.9 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#81D4FA",null,0],["M10.35 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M12.8 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#26C6A6",null,0],["M15.25 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#F48FB1",null,0]],"music":[["M9 18V5l10-2v13",null,"#FFB300",2.4],["M3.5 18a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0z","#FFB300",null,0],["M13.5 16a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0z","#FFB300",null,0]],"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#26C6DA",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#26C6DA",2.6],["M12 17v4",null,"#26C6DA",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"warning":[["M12 2.5L23 21H1z","#FFC107","#0B2557",1.2],["M12 9.5v6",null,"#3E2723",2.2],["M12 18.2h.01",null,"#3E2723",2.6]],"autoscroll":[["M12 4v14",null,"#66BB6A",3],["M6.5 12.5L12 18l5.5-5.5",null,"#66BB6A",3],["M5 21h14",null,"#B0BEC5",2.4]],"updatearrow":[["M12 2.5v11",null,"#43A047",2.8],["M7 9l5 5 5-5",null,"#43A047",2.8],["M5 20.2h14",null,"#ECEFF1",4],["M5 20.2h14",null,"#0A2558",2.4],["M5 20.2h8.6",null,"#43A047",2.4]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"foldernew":[["M1.5 5.5a2 2 0 0 1 2-2h5l2 2.5h8.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFA726",null,0],["M1.5 9a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFCA28",null,0],["M12.2 16.6a5.6 5.6 0 1 0 11.2 0a5.6 5.6 0 1 0 -11.2 0z","#2F7FD6","#8EC1FF",1.2],["M17.8 13.7v5.8",null,"#FFFFFF",2.1],["M14.9 16.6h5.8",null,"#FFFFFF",2.1]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"checkdeep":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#2E7D32",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
+const ICONS = {"resetgreen":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#66BB6A",2.6],["M22 3v6h-6",null,"#66BB6A",2.6]],"directlink":[["M6.5 19.5a4.5 4.5 0 0 1 -0.6 -8.96A6 6 0 0 1 17.5 9.2 5.2 5.2 0 0 1 17 19.5z",null,"#FFFFFF",3.2],["M6.5 19.5a4.5 4.5 0 0 1 -0.6 -8.96A6 6 0 0 1 17.5 9.2 5.2 5.2 0 0 1 17 19.5z","#1565C0",null,0],["M12 10v7.4",null,"#FFFFFF",2.4],["M8.9 14.4l3.1 3.1 3.1-3.1",null,"#FFFFFF",2.4]],"library":[["M2.91 1.391h7.272a0.909 0.909 0 0 1 0.909 0.909v5.454a0.909 0.909 0 0 1 -0.909 0.909h-7.272a0.909 0.909 0 0 1 -0.909 -0.909v-5.454a0.909 0.909 0 0 1 0.909 -0.909z","#26C6DA",null,0],["M3.819 2.3h5.454v5.454h-5.454z","#E0F7FA",null,0],["M2.546 2.027h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 2.027h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 3.663h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 3.663h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 5.3h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 5.3h0.727v0.727h-0.727z","#E0F7FA",null,0],["M2.546 6.936h0.727v0.727h-0.727z","#E0F7FA",null,0],["M9.818 6.936h0.727v0.727h-0.727z","#E0F7FA",null,0],["M5.864 3.482v3.091l2.5 -1.545z","#26C6DA",null,0],["M16.09 7.754V1.845l4.545 -0.909v5.909",null,"#FFB300",1.091],["M13.591 7.754a1.273 1.273 0 1 0 2.545 0a1.273 1.273 0 1 0 -2.545 0z","#FFB300",null,0],["M18.136 6.845a1.273 1.273 0 1 0 2.545 0a1.273 1.273 0 1 0 -2.545 0z","#FFB300",null,0],["M7.5 21.134V12.1A0.7 0.7 0 0 1 8.2 11.4H9.4A0.7 0.7 0 0 1 10.1 12.1V21.134z","#EF5350",null,0],["M10.7 21.134V10.799999999999999A0.7 0.7 0 0 1 11.399999999999999 10.1H12.6A0.7 0.7 0 0 1 13.299999999999999 10.799999999999999V21.134z","#42A5F5",null,0],["M13.9 21.134V12.1A0.7 0.7 0 0 1 14.6 11.4H15.8A0.7 0.7 0 0 1 16.5 12.1V21.134z","#66BB6A",null,0],["M8.0 14.2h1.6",null,"#FFFFFF",0.789],["M11.2 12.9h1.6",null,"#FFFFFF",0.789],["M14.4 14.2h1.6",null,"#FFFFFF",0.789],["M4.764 21.98h14.473",null,"#FFCA28",1.127]],"books":[["M2 2h8a1 1 0 0 1 1 1v6a1 1 0 0 1 -1 1h-8a1 1 0 0 1 -1 -1v-6a1 1 0 0 1 1 -1z","#26C6DA",null,0],["M3 3h6v6H3z","#E0F7FA",null,0],["M1.6 2.7h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 2.7h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 4.5h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 4.5h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 6.3h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 6.3h0.8v0.8h-0.8z","#E0F7FA",null,0],["M1.6 8.1h0.8v0.8h-0.8z","#E0F7FA",null,0],["M9.6 8.1h0.8v0.8h-0.8z","#E0F7FA",null,0],["M5.25 4.3v3.4l2.75-1.7z","#26C6DA",null,0],["M16.5 9V2.5l5-1V8",null,"#AB47BC",1.2],["M13.75 9a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z","#AB47BC",null,0],["M18.75 8a1.4 1.4 0 1 0 2.8 0a1.4 1.4 0 1 0 -2.8 0z","#AB47BC",null,0],["M7.75 16.25a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#EF5350",null,0],["M11 15a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#42A5F5",null,0],["M14.25 16.75a0.75 0.75 0 0 1 0.75 -0.75h1.25a0.75 0.75 0 0 1 0.75 0.75V22h-2.75z","#66BB6A",null,0],["M8.5 16.75h1.6",null,"#FFFFFF",0.7],["M11.65 15.5h1.6",null,"#FFFFFF",0.7],["M14.9 17.25h1.6",null,"#FFFFFF",0.7],["M7 22.75h10",null,"#FFCA28",1]],"phone":[["M8.5 1.2h7a2.3 2.3 0 0 1 2.3 2.3v17a2.3 2.3 0 0 1 -2.3 2.3h-7a2.3 2.3 0 0 1 -2.3 -2.3v-17a2.3 2.3 0 0 1 2.3 -2.3z","#757575",null,0],["M8.5 2.8h7a1.5 1.5 0 0 1 1.5 1.5v15.4a1.5 1.5 0 0 1 -1.5 1.5h-7a1.5 1.5 0 0 1 -1.5 -1.5v-15.4a1.5 1.5 0 0 1 1.5 -1.5z","#000000",null,0],["M10.4 2.1h3.2",null,"#424242",0.5],["M7.9 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#E6C07B",null,0],["M10.35 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#FFB300",null,0],["M12.8 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#F48FB1",null,0],["M15.25 4.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M7.9 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#26C6A6",null,0],["M10.35 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#81D4FA",null,0],["M12.8 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#FFB300",null,0],["M15.25 7h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#E6C07B",null,0],["M7.9 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#FFB300",null,0],["M10.35 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#F48FB1",null,0],["M12.8 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#26C6A6",null,0],["M15.25 9.5h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M7.9 12h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M10.35 12h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#81D4FA",null,0],["M7.9 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#81D4FA",null,0],["M10.35 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#2196F3",null,0],["M12.8 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#26C6A6",null,0],["M15.25 18.2h1a0.45 0.45 0 0 1 0.45 0.45v1a0.45 0.45 0 0 1 -0.45 0.45h-1a0.45 0.45 0 0 1 -0.45 -0.45v-1a0.45 0.45 0 0 1 0.45 -0.45z","#F48FB1",null,0]],"music":[["M9 18V5l10-2v13",null,"#FFB300",2.4],["M3.5 18a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0z","#FFB300",null,0],["M13.5 16a2.8 2.8 0 1 0 5.6 0a2.8 2.8 0 1 0 -5.6 0z","#FFB300",null,0]],"announce":[["M4.9 4.9a10.4 10.4 0 0 0 0 14.2",null,"#FFD54F",2.2],["M19.1 4.9a10.4 10.4 0 0 1 0 14.2",null,"#FFD54F",2.2],["M7.9 7.9a6.2 6.2 0 0 0 0 8.2",null,"#FFB300",2.4],["M16.1 7.9a6.2 6.2 0 0 1 0 8.2",null,"#FFB300",2.4],["M9.4 12a2.6 2.6 0 1 0 5.2 0a2.6 2.6 0 1 0 -5.2 0z","#FFB300",null,0]],"poweroff":[["M7 6.3a8 8 0 1 0 10 0",null,"#FF1717",2.8],["M12 2.8v8.4",null,"#FF1717",2.8]],"move":[["M12 3v18",null,"#42A5F5",2.6],["M7 8l5-5 5 5",null,"#66BB6A",2.6],["M7 16l5 5 5-5",null,"#42A5F5",2.6]],"ratio":[["M8 21h8",null,"#78909C",2.4],["M12 4v17",null,"#78909C",2.4],["M4 7.5h16",null,"#42A5F5",2.4],["M4 7.5l-2.5 7.5M4 7.5l2.5 7.5",null,"#AB47BC",1.4],["M20 7.5l-2.5 7.5M20 7.5l2.5 7.5",null,"#AB47BC",1.4],["M1.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0],["M17.5 15h5a2.5 2.5 0 0 1-5 0z","#AB47BC",null,0]],"sound":[["M3 9h4l5-4v14l-5-4H3z","#42A5F5",null,0],["M15.5 9a4.5 4.5 0 0 1 0 6",null,"#42A5F5",2.2],["M18.3 6.3a8.5 8.5 0 0 1 0 11.4",null,"#90CAF9",2.2]],"mute":[["M3 9h4l5-4v14l-5-4H3z","#78909C",null,0],["M15 9.5l6 6",null,"#EF5350",2.4],["M21 9.5l-6 6",null,"#EF5350",2.4]],"movetop":[["M5 4h14",null,"#66BB6A",2.6],["M12 20V9",null,"#66BB6A",3],["M6.5 14l5.5-5.5 5.5 5.5",null,"#66BB6A",3]],"moveup":[["M12 20V5",null,"#42A5F5",3],["M6.5 10.5L12 5l5.5 5.5",null,"#42A5F5",3]],"movedown":[["M12 4v15",null,"#42A5F5",3],["M6.5 13.5L12 19l5.5-5.5",null,"#42A5F5",3]],"movebottom":[["M5 20h14",null,"#66BB6A",2.6],["M12 4v11",null,"#66BB6A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#66BB6A",3]],"addpeer":[["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0],["M13 16a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 13.2v5.6",null,"#FFFFFF",1.9],["M15.2 16h5.6",null,"#FFFFFF",1.9]],"addtracker":[["M2 10a8 8 0 1 0 16 0a8 8 0 1 0 -16 0z","#EF5350",null,0],["M5 10a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#FFFFFF",null,0],["M7.8 10a2.2 2.2 0 1 0 4.4 0a2.2 2.2 0 1 0 -4.4 0z","#EF5350",null,0],["M12.5 18a5.5 5.5 0 1 0 11 0a5.5 5.5 0 1 0 -11 0z","#66BB6A",null,0],["M18 15.2v5.6",null,"#FFFFFF",1.9],["M15.2 18h5.6",null,"#FFFFFF",1.9]],"general":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M12 11v6",null,"#FFFFFF",2.6],["M12 7h.01",null,"#FFFFFF",3.4]],"files":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M8 13h8",null,"#FFFFFF",2],["M8 17h6",null,"#FFFFFF",2]],"priority":[["M5 3v18",null,"#90A4AE",2.2],["M12 3v18",null,"#90A4AE",2.2],["M19 3v18",null,"#90A4AE",2.2],["M1.8 15a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#EF5350",null,0],["M8.8 8a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#4DA3FF",null,0],["M15.8 14a3.2 3.2 0 1 0 6.4 0a3.2 3.2 0 1 0 -6.4 0z","#42A5F5",null,0]],"peers":[["M14 7a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#90CAF9",null,0],["M13 20v-1a4 4 0 0 1 4-4h1a4 4 0 0 1 4 4v1z","#90CAF9",null,0],["M5.5 8a3.5 3.5 0 1 0 7 0a3.5 3.5 0 1 0 -7 0z","#42A5F5",null,0],["M2 21v-2a5 5 0 0 1 5-5h4a5 5 0 0 1 5 5v2z","#1E88E5",null,0]],"trackers":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#EF5350",null,0],["M6 12a6 6 0 1 0 12 0a6 6 0 1 0 -12 0z","#FFFFFF",null,0],["M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#EF5350",null,0]],"webseeds":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#42A5F5",null,0],["M7 6c2-1 3 1 5 1s1 3-1 3-1 2-3 2-3-2-2-4 1-2 1-2z","#66BB6A",null,0],["M14 14c2 0 4 1 4 3s-2 3-3 3-2-2-2-3 0-3 1-3z","#66BB6A",null,0]],"stalled":[["M7 20V5",null,"#FFFFFF",5.4],["M3 9l4-4 4 4",null,"#FFFFFF",5.4],["M17 4v15",null,"#FFFFFF",5.4],["M13 15l4 4 4-4",null,"#FFFFFF",5.4],["M7 20V5",null,"#78909C",2.8],["M3 9l4-4 4 4",null,"#78909C",2.8],["M17 4v15",null,"#8BC34A",2.8],["M13 15l4 4 4-4",null,"#8BC34A",2.8]],"swarm":[["M2 12h5l3-8 4 16 3-8h5",null,"#26A69A",2.6]],"pieces":[["M5 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#EF5350",null,0],["M15 3h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#4DA3FF",null,0],["M15 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#66BB6A",null,0],["M5 13h4a2 2 0 0 1 2 2v4a2 2 0 0 1 -2 2h-4a2 2 0 0 1 -2 -2v-4a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"statistics":[["M4.5 11h2a1.5 1.5 0 0 1 1.5 1.5v7a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-7a1.5 1.5 0 0 1 1.5 -1.5z","#42A5F5",null,0],["M11 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M17.5 8h2a1.5 1.5 0 0 1 1.5 1.5v10a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-10a1.5 1.5 0 0 1 1.5 -1.5z","#66BB6A",null,0]],"settings":[["M12 2.5v3",null,"#90A4AE",3],["M12 18.5v3",null,"#90A4AE",3],["M2.5 12h3",null,"#90A4AE",3],["M18.5 12h3",null,"#90A4AE",3],["M5.3 5.3l2.1 2.1",null,"#90A4AE",3],["M16.6 16.6l2.1 2.1",null,"#90A4AE",3],["M18.7 5.3l-2.1 2.1",null,"#90A4AE",3],["M7.4 16.6l-2.1 2.1",null,"#90A4AE",3],["M5.5 12a6.5 6.5 0 1 0 13 0a6.5 6.5 0 1 0 -13 0z",null,"#78909C",3],["M9.5 12a2.5 2.5 0 1 0 5 0a2.5 2.5 0 1 0 -5 0z","#FFA726",null,0]],"comment":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10l-5 4.5V17H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#FFB300",null,0],["M7 8h10",null,"#FFFFFF",2],["M7 12h6",null,"#FFFFFF",2]],"pause":[["M6.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0],["M15.5 3h2a1.5 1.5 0 0 1 1.5 1.5v15a1.5 1.5 0 0 1 -1.5 1.5h-2a1.5 1.5 0 0 1 -1.5 -1.5v-15a1.5 1.5 0 0 1 1.5 -1.5z","#FFA726",null,0]],"play":[["M7 4.5v15l13-7.5z","#66BB6A","#66BB6A",2.4]],"stream":[["M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-10a2 2 0 0 1 2 -2z","#8BC34A",null,0],["M10 7v6l5-3z","#FFFFFF",null,0],["M8 21h8",null,"#8BC34A",2.6],["M12 17v4",null,"#8BC34A",2.4]],"select":[["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3v-12a3 3 0 0 1 3 -3z","#66BB6A",null,0],["M7.5 12.5l3 3 6-7",null,"#FFFFFF",2.6]],"trashred":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#C4504E",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#F28B82",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#E57373",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#6E2A2C",null,0]],"trash":[["M4.6 7.4L6.9 20.2H17.1L19.4 7.4z","#4A6591",null,0],["M5.4 8L7.5 19.6H8.6L6.5 8z","#8FB8E8",null,0],["M18.6 8L16.6 19.6H15.7L17.7 8z","#7FA6D6",null,0],["M6.9 18.6H17.1L16.95 20.1Q16.8 21.3 15.6 21.3H8.4Q7.2 21.3 7.05 20.1z","#90A4AE",null,0],["M4.4 6a7.6 2.5 0 1 0 15.2 0a7.6 2.5 0 1 0 -15.2 0z","#B0BEC5",null,0],["M5.6 6a6.4 1.7 0 1 0 12.8 0a6.4 1.7 0 1 0 -12.8 0z","#34476B",null,0]],"portfwd":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#FFA726",null,0],["M7 12h9",null,"#FFFFFF",2.4],["M12.5 8l4 4-4 4",null,"#FFFFFF",2.4]],"network":[["M2.5 9.5a14 14 0 0 1 19 0",null,"#90CAF9",2.4],["M5.5 13a9.5 9.5 0 0 1 13 0",null,"#42A5F5",2.4],["M8.8 16.2a5 5 0 0 1 6.4 0",null,"#1E88E5",2.4],["M10.1 19.8a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z","#1E88E5",null,0]],"connection":[["M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71",null,"#42A5F5",2.6],["M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71",null,"#FFA726",2.6]],"speed":[["M13 2L4 14h7l-1 8 10-12h-7l1-8z","#4DA3FF","#FFA000",1]],"warning":[["M12 2.5L23 21H1z","#FFC107","#0B2557",1.2],["M12 9.5v6",null,"#3E2723",2.2],["M12 18.2h.01",null,"#3E2723",2.6]],"autoscroll":[["M12 4v14",null,"#66BB6A",3],["M6.5 12.5L12 18l5.5-5.5",null,"#66BB6A",3],["M5 21h14",null,"#B0BEC5",2.4]],"updatearrow":[["M12 2.5v11",null,"#43A047",2.8],["M7 9l5 5 5-5",null,"#43A047",2.8],["M5 20.2h14",null,"#ECEFF1",4],["M5 20.2h14",null,"#0A2558",2.4],["M5 20.2h8.6",null,"#43A047",2.4]],"lowstorage":[["M2 11V8a3.5 3.5 0 0 1 3.5 -3.5h10A3.5 3.5 0 0 1 19 8v3z","#B0BEC5",null,0],["M2 11h17v5.5a3.5 3.5 0 0 1 -3.5 3.5h-10A3.5 3.5 0 0 1 2 16.5z","#78909C",null,0],["M4.6 15.6a1.2 1.2 0 1 0 2.4 0a1.2 1.2 0 1 0 -2.4 0z","#EF5350",null,0],["M9.5 15.6h6",null,"#CFD8DC",1.6],["M17.2 10.2L23.4 21.4H11z","#FFC107","#0B2557",1.5],["M17.2 14v3.6",null,"#3E2723",1.7],["M17.2 19.6h.01",null,"#3E2723",2]],"storage":[["M5 6h14a3 3 0 0 1 3 3v6a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-6a3 3 0 0 1 3 -3z","#78909C",null,0],["M2 12V9a3 3 0 0 1 3-3h14a3 3 0 0 1 3 3v3z","#B0BEC5",null,0],["M5.9 15.2a1.1 1.1 0 1 0 2.2 0a1.1 1.1 0 1 0 -2.2 0z","#66BB6A",null,0],["M10.5 15.2h6",null,"#CFD8DC",1.8]],"foldernew":[["M1.5 5.5a2 2 0 0 1 2-2h5l2 2.5h8.5a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFA726",null,0],["M1.5 9a2 2 0 0 1 2-2h15a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H3.5a2 2 0 0 1-2-2z","#FFCA28",null,0],["M12.2 16.6a5.6 5.6 0 1 0 11.2 0a5.6 5.6 0 1 0 -11.2 0z","#2F7FD6","#8EC1FF",1.2],["M17.8 13.7v5.8",null,"#FFFFFF",2.1],["M14.9 16.6h5.8",null,"#FFFFFF",2.1]],"folder":[["M2 6a2 2 0 0 1 2-2h5l2 2.5h9a2 2 0 0 1 2 2V18a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#FFA726",null,0],["M2 10a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2z","#4DA3FF",null,0]],"rss":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0]],"log":[["M5 4h14a3 3 0 0 1 3 3v10a3 3 0 0 1 -3 3h-14a3 3 0 0 1 -3 -3v-10a3 3 0 0 1 3 -3z","#37474F",null,0],["M6 9l3.5 3L6 15",null,"#66BB6A",2.2],["M12 16h6",null,"#B0BEC5",2.2]],"search":[["M3 10.5a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#E3F2FD","#42A5F5",2.6],["M16 16l5.5 5.5",null,"#EF5350",3]],"webui":[["M4 3h16a2 2 0 0 1 2 2v9a2 2 0 0 1 -2 2h-16a2 2 0 0 1 -2 -2v-9a2 2 0 0 1 2 -2z","#5C6BC0",null,0],["M5 5h14a1 1 0 0 1 1 1v7a1 1 0 0 1 -1 1h-14a1 1 0 0 1 -1 -1v-7a1 1 0 0 1 1 -1z","#E8EAF6",null,0],["M12 16v4",null,"#7986CB",2.4],["M8 21h8",null,"#7986CB",2.6]],"magnet":[["M5 5v7a7 7 0 0 0 14 0V5",null,"#EF5350",4.6],["M5 4.5v3.2",null,"#B0BEC5",4.6],["M19 4.5v3.2",null,"#B0BEC5",4.6],["M10.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6],["M14.2 1.5l-1.6 3h2l-1.2 3",null,"#4DA3FF",1.6]],"recheck":[["M4 12a8 8 0 0 1 14-5.3",null,"#42A5F5",2.6],["M18.5 3v4.5H14",null,"#42A5F5",2.6],["M20 12a8 8 0 0 1-14 5.3",null,"#66BB6A",2.6],["M5.5 21v-4.5H10",null,"#66BB6A",2.6]],"reannounce":[["M22 2L2 9.5l7.5 3 3 7.5z","#42A5F5",null,0],["M22 2L9.5 12.5l3 7.5z","#1E88E5",null,0]],"sort":[["M3 6h18",null,"#EF5350",3],["M3 12h13",null,"#FFA726",3],["M3 18h8",null,"#66BB6A",3]],"filter":[["M3 4h18l-7 8.5V20l-4-2v-5.5z","#AB47BC",null,0]],"list":[["M9 6h12",null,"#FFFFFF",5],["M9 12h12",null,"#FFFFFF",5],["M9 18h12",null,"#FFFFFF",5],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#FFFFFF","#FFFFFF",2.2],["M9 6h12",null,"#90A4AE",2.4],["M9 12h12",null,"#90A4AE",2.4],["M9 18h12",null,"#90A4AE",2.4],["M2.8 6a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#EF5350",null,0],["M2.8 12a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#4DA3FF",null,0],["M2.8 18a1.7 1.7 0 1 0 3.4 0a1.7 1.7 0 1 0 -3.4 0z","#66BB6A",null,0]],"download":[["M12 3v12",null,"#FFFFFF",5.6],["M6.5 10l5.5 5.5 5.5-5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 3v12",null,"#8BC34A",3],["M6.5 10l5.5 5.5 5.5-5.5",null,"#8BC34A",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"upload":[["M12 15V3",null,"#FFFFFF",5.6],["M6.5 8.5L12 3l5.5 5.5",null,"#FFFFFF",5.6],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#FFFFFF",5.2],["M12 15V3",null,"#42A5F5",3],["M6.5 8.5L12 3l5.5 5.5",null,"#42A5F5",3],["M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3",null,"#78909C",2.6]],"check":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"checkdeep":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#2E7D32",null,0],["M7 12.5l3.5 3.5 6.5-7",null,"#FFFFFF",2.8]],"copy":[["M5 3h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#90CAF9",null,0],["M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-8a2 2 0 0 1 -2 -2v-8a2 2 0 0 1 2 -2z","#42A5F5",null,0]],"hash":[["M4 9h16",null,"#FFA726",2.6],["M4 15h16",null,"#FFA726",2.6],["M10 3L8 21",null,"#AB47BC",2.6],["M16 3l-2 18",null,"#AB47BC",2.6]],"sequential":[["M5 6l6 6-6 6",null,"#90CAF9",3],["M12 6l6 6-6 6",null,"#1E88E5",3]],"flag":[["M5 22V3",null,"#78909C",2.6],["M5 4h14l-3 4.5 3 4.5H5z","#EF5350",null,0]],"edit":[["M15.5 4.5l4 4L8 20l-4-4z","#4DA3FF",null,0],["M15.5 4.5l2-2a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3l-2 2z","#EF5350",null,0],["M4 16l4 4-5 1z","#8D6E63",null,0]],"save":[["M5 3h12l4 4v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z","#42A5F5",null,0],["M7 3h8v6H7z","#E3F2FD",null,0],["M7 14h10v7H7z","#E3F2FD",null,0],["M12 4.5v3",null,"#1E88E5",1.8]],"back":[["M20 12H5",null,"#FFA726",3],["M11 5l-7 7 7 7",null,"#FFA726",3]],"theme":[["M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z","#4DA3FF",null,0],["M17 2v4",null,"#4DA3FF",1.6],["M15 4h4",null,"#4DA3FF",1.6]],"selectall":[["M2 13l4 4 8-9",null,"#66BB6A",2.8],["M10 15l2 2 9-11",null,"#42A5F5",2.8]],"selectnone":[["M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0z","#FF5A5F",null,0],["M8.6 8.6l6.8 6.8",null,"#FFFFFF",2.2],["M15.4 8.6l-6.8 6.8",null,"#FFFFFF",2.2]],"addfile":[["M6 2h8l6 6v12a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z","#64B5F6",null,0],["M14 2v6h6z","#1E88E5",null,0],["M11.5 17a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M16.5 14.5v5",null,"#FFFFFF",2],["M14 17h5",null,"#FFFFFF",2]],"addfeed":[["M7 2h10a5 5 0 0 1 5 5v10a5 5 0 0 1 -5 5h-10a5 5 0 0 1 -5 -5v-10a5 5 0 0 1 5 -5z","#FFA726",null,0],["M6.5 11a6.5 6.5 0 0 1 6.5 6.5",null,"#FFFFFF",2.2],["M6.5 6a11.5 11.5 0 0 1 11.5 11.5",null,"#FFFFFF",2.2],["M5.7 17a1.8 1.8 0 1 0 3.6 0a1.8 1.8 0 1 0 -3.6 0z","#FFFFFF",null,0],["M13 18a5 5 0 1 0 10 0a5 5 0 1 0 -10 0z","#66BB6A",null,0],["M18 15.5v5",null,"#FFFFFF",2],["M15.5 18h5",null,"#FFFFFF",2]],"refresh":[["M20.5 15a9 9 0 1 1-2.1-9.4L22 9",null,"#26A69A",2.6],["M22 3v6h-6",null,"#FFA726",2.6]],"clock":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#E3F2FD","#42A5F5",2],["M12 6.5V12l3.5 2.5",null,"#FFA726",2.4]],"checklist":[["M4.9 8.2L7.4 10.7L11.2 6.4",null,"#22B14C",2.4],["M12.8 8.7H18.8",null,"#42A5F5",2.2],["M7.6 12.9h.01",null,"#42A5F5",2.2],["M10.8 12.9H18.8",null,"#42A5F5",2.2],["M7.6 17.2h.01",null,"#42A5F5",2.2],["M10.8 17.2H18.8",null,"#42A5F5",2.2]],"plus":[["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#66BB6A",null,0],["M12 7v10",null,"#FFFFFF",2.6],["M7 12h10",null,"#FFFFFF",2.6]],"share":[["M8.6 10.7l6.8-4",null,"#90A4AE",2],["M8.6 13.3l6.8 4",null,"#90A4AE",2],["M15 5a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#42A5F5",null,0],["M3 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#66BB6A",null,0],["M15 19a3 3 0 1 0 6 0a3 3 0 1 0 -6 0z","#AB47BC",null,0]],"encryption":[["M12 4.5V2.2",null,"#2E7D32",1.4],["M12 19.5v2.3",null,"#2E7D32",1.4],["M4.5 12H2.2",null,"#2E7D32",1.4],["M19.5 12h2.3",null,"#2E7D32",1.4],["M10.5 2a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M10.5 22a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M0.7 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M20.3 12a1.5 1.5 0 1 0 3 0a1.5 1.5 0 1 0 -3 0z","#2E7D32",null,0],["M4.5 12a7.5 7.5 0 1 0 15 0a7.5 7.5 0 1 0 -15 0z","#1E88E5",null,0],["M9.8 11.5V9.8a2.2 2.2 0 0 1 4.4 0V11.5",null,"#FFFFFF",1.8],["M8.5 11.5h7a1 1 0 0 1 1 1v4a1 1 0 0 1 -1 1h-7a1 1 0 0 1 -1 -1v-4a1 1 0 0 1 1 -1z","#FFFFFF",null,0],["M12 13.6v1.6",null,"#1E88E5",1.4]]};
 const SAVEFOLDER_IMG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAYAAACOEfKtAAAn20lEQVR42t2deZxlVXXvv2vvc+69NVfP3UwyNiBEBcSJICo+4xBjotK+6EuiRsyLiYk+0eRFE0TzjEaCxocTfhLiHCFOQWOMKKCBoAKCSCMN3c3Qc3V1zXWHc/Ze74+9z3BvV4NJXt7nk1efT1HVt+4995611/BbvzUg/Fu+LlXDGcgF6xCAmwBu5D/f17PizymUe1AuE/8f92aXqrngBk34//3rUk24VM3P+nR5zGeoCtdi2CKueOhxV88cz+jk6UY4SYWjvGdCHU0DDQAPGAjHqeE1RlDvEGNR78F51AgiAkj8HIoiCIqKoKrhcVVAUASDBw9qJFxTPcYLIuFtw/spKhaDoqq1O1UwBu/De/ckYR5hj2Zs6y7Obt3/+lU7y/u+Ri0X4RHRRxPPo2vUNWoRcYB73NVTpzU3rH0V8IJsntPy2fZItjiLn5vBLy3iej3wHpG67AkSkerfEv/hNUgt/FPR8h4lPhHQ4mI1KZR/1r7rhhd41IeLGtH4/iCqiCiq4bMoBpOm2NERzPgakvFVtIYn2yd+We/2juvyfQf+dtcWeaCUQU15fnYNjC/c9MHdx42detSl4nll75G9rflb/oGlu2+lt/eh3C/PefI83p9EaUjtdwb+LdVbSu3tVUFMFJqu/DGF6n1QUB+vqbXr+Erg5XW0en55sj48JgI2wY5OSrrphHTo8U9n9NwX0Dhm3ZLzXN39yX2X7b3stIOPJkQ5oh+4TPKTPrewJV07+uHuQ7vXTn3q/bp4x3czuh1Dc0RoNEVMA2wSb15ARePvUt50+Ram9m4DN14XrPqB1x32mmjmg4LW6pqq0ZFQGD/ggwrWBaoefI66DHpdpbestIb8yFnPSVf/6iWSbFr3UGfv4sV7f3vsW4VMHluA8Yknfq7ze8na5l/OfOnTTH3qgz1cZmVkHGwjCKzUOotiCsvUICgjfQIyJpqj0m/ghaClXw59Gqo/k6vuu3bpAjwa/Gm4mDpQ1eAYvUipqYWxI7geujjtpTni1/z62xsjz36J6021f2Pvbw9/diVNlJXM9nGfXH5lunHoswc+dnk2/5WPi6zaYLAN1DsVCRqnmCICSNQKEBuuWQq4eBcZ0KKoSZWarmyyxe+FrI9oQPoowvT1xzQKTMLjPjrKQmMVfB4+Wt4VXZhxEy9/ixl/6etNb//Si/f/3ujXuVRNHe6YPmx3Ef6YK/efbCaHrpr+wqfc/Fc+LrJmk8FYUE8hvD7zFKlMthBMeaq1myi+y7vxlTBLVaj5LfXxocKkdVA9i9ceQXi6wuEVjthoOGwrpfsp78uGl9pUZXK9nbv2cp3/1pcx60Y+vfq9jxzDO9E6zKkEeAaCiMrq9e9rP/DwyMznr3Ayuc6gEs3PVL5OpEQeIYBGYaknmIkPAlKn4MJJ48PvPtf4nJofctJnSqoBgBQC78MidVegikYtIgIorZ/FYZqpVeCJYVyMBJcThSgGJAn3q6iMrzZzn//TLN99YFW6/pj3IqKcUR2bKbVvi7hVV0yf4Ty/NHvNBxzqLCYJnyCcjg5YjxgLxoIxGr/B2Pi4AWOLx1WMQYxRLZ8nijGoMWiQXiFUp9RATSXowvm7KopqzYep1yiXeFg6IODo4woTrjBSoXkShQliRIt/Jw3Fdezc373fKVy05n1Tp7JFXKGFSU2QPl21+lW9PQeTztbv9WRozNZOvQ90GSu4PMfNLkLuoglr3enXwF+fH6yipwh4D9bC+KiaNEVdhOClXYiW11MfgXYRrnQAsggl6C3An9cVrHvwMemP4PFbxIQn+wwZmqD3kxtcb990Q1avfSVwaSGzIMB34rgMFC5s3/kd6C4LzTGJ+KwSHh6xgpudYWhslLO2PFdOeMYZJBNj4Z6jeZgQ31BVTEQRAuHxWkDotdvs/P5W7vjKjSzNHMSsmgxC9C4GpEFMiQTT0hXgS6FYhVDrf5cqxymyq/K6OiBcCVpY+lgrGAtL09K+69vaes6W5wOXFjJLIjzXsffsWpN32Nzb/kNIGqYvUGghPPDThzjzv5wnz//QJXRPOp6HDsDiQtAVT+Xvi3uuZwu2LgsNEPKkl72MMy/5dbn+d97D/d+6Ve36tfhcwfRpRHVFdbUIXrvpehAqDqluutTvJWqy1mBSHagXN1M/vKRl8h0/EHfels1j79m1ZkFkGlVJuBYDONc4+nhd9hP+4COepCm1CwvqVQz4QzNy+gvP58KvfIgbfgo/vqJLNk3/SZbYr2YuVoJbMv1PFQn++vizHsdTrr0Sed1bZds138Ru2IB3vQDKMbVj6cM4WoMpWsmwEF6fuUZAXQ/Z5aHUjzsCBK1FbQmJZ9JADz7sfNtP0Dj6eGCaLZiEe26UeMMb804mfmk2F5PaflCqaK8nI+smOePKP+Frt6Hbr+mKNCy2OYBsAnCV6vBEjVVBpaYK2qdDD97SY2aPlWd8/HIyzdl57TfUrD8qOALx0cOZQElENSlDrwyAZ9GaNvUdany+rSToPQN+vsqgBvNxY9Glg95lmbXN5iYAHo8kBSkmhgntdtFeGzH1qKsiRvDzs7phy8tlx9Batn+1i2laFUE0gwIViQI2uvlSy7yoCxooRUAfQHOtYcPCTq/f+7zl3I98QDAqO79wHTA0oNKmSNEGkoC6ufsBgF33l7b25hbGx5FGU4LPNSEVJaaiUksEfYjS2murdtv44eaqw9gYhSZZDt4p1lY2FsxC8Dm9U0/mwW3AIjAWQDuqiDWKelEFcZFrokyhItcScKa6wjCqHMs5SJrC0sOOH15jOfuKv+TJv/qLyKE5MpOgqvgiJ9N+ayxBjwjOKxpxvY/43Id3iixP+CxZL+Pg3fey+6s3sHhgSmViMroCGwONaHET5WmIDXlzlqNK6zABOjBa4Kv+rJ+CGJpxRtwM4D2amxIjq3MFOxI+olcpgqhWDlqlDKoR5dShjoBNlYWdTm/9tJETnvkC0uMqhOIqZFdA5oD4ip++CsTegfNRqXz1nMLCvULzqXD0K3ex94//UBa+dztMrA7gXZKoqSXeKvPq4HK1MKZ+AVoDztRk1k/sCeTaa+doD8g9ZA68Kl4F50XUEwjSiL8EwRRov34kBeiXFTFaQyDfp7r1U0uRNIwMay1+ljClJP0UXEGrFuC7gDNlfFDUF6ob0PwJ6xh981ViDlyE2/4gMjIen1+n3w5PHdWvIEDn60xSDXuUibZHuw7NgMwJmSrOo86r9U6cc+rns8B4ONXyk0SuoQ/TFPDImtodRh3xPqA1U6eitVDbiiVVT3n9wktojQdU7f83BJZ1OBHbTIMnfWCKxe5Rai98g3DfGwQ/rKW7VUM/Hgw+WAfS71KAPi9o4YFcM9hpOJLcQw70eiAimucY9bj5DmMjXi44p8WqVtJ3BnWtG4QZYkQCL1+5TNVB+qqW1xY0WUyXa25ACl5BI/bTepBWjyDMtb3ccOccc4esmImW+iSFvQfxE09EJlZDty2kwxqE12e/JZeudfutC9AI6lUP599Uo6v2ol0PXTB5T0VUjMvIZttccGaTv/n9Yzh+Q9rHT/wHf8kKbMGjfnk8jxzo8brLt3P97YdI1o6KT1XptKAxAu39qr4lGKd9JC/aF+tZyQd6H11dn9FXL7EW9Z1cdB7l4KLQUNzCsq6ZzORv33IiQ8NNdh7IEPG1Sk51sUFwIUeSSbSRlalUKUOa1IU3mJLJQDZX+5ocbXH1JSfz5FffLPsfbMPYmDA2DrMLSraMaY6h6qLfUQXbjytF8CsWlUqGqs6CRHEbI87Nky4sc+oaz+S5BmkZ2gdFLnzaeroTTR6ayWg0pMiY+6iFOn2qj84lRwQ+YL3Ukws5Aqcuj0qxFo/tamesWdXklf/taK6/5SDpZIofEpw7R3bf9gMO7d2HTKyPl0wjRVYFkwKn+8MEWNB4fdrjVIyKP3SQ8395C6971ytoHauyv3MCU5nVpRxZyOBPHnSBII9v5CIL4hG8ajwbjRSq9BElUgpHyqpmnbYboGZL7FiwV1KP8FrPfKUGYzVymNHaDuSMPOVUnvCMU1EgMY6Ri/8a257i3o9+jBv+4q9gdFW8H1uSrFLEqpU00JX/KVTGYwy4mVnO/cULufjLH+XmKbjh1oxDi6Iuz1EfnmlFAg7T4hBiCl0AtVIStciqVOBEKcuOxesHyWXVkMgF+Vav876mpLGyGagflUj9KR7EqKhUKMP7LLBkMQCIyRgaXccTL/5jTp7rsO3jnxGzaoMGbCwxAusgKzpQF+7zm16995hGwgV//Ea+PQtfu7WrqU1oGUVTQV2BjQNwVxczAUTVV6xRyDv7Cec+8y2JZq0V1URVVAbZexEtQXN8TpVySUyZKdLmiJqtoEarQ1WFVKg+XkBTvbkut9zUZM3TLya55su4LAuEavhAWrravFS1mgBzpG4vIoLv9mRkwxoOHr2JH25DLZbEgsuQUlNKglcpheZVcCWwEB8FAgg+YDlTUUel7UqQhqgXdaio77NqREVLzfLxhb6Pc1FKjdJK7mVSoX3Vgb5ytoZEvSEwNbUGHV4N09OQpLVKf1l4PDwKY4kUmanctii9POeBBcdSG8QreS8IQV2MCl7FF0Gizsj7gkQW1VwRiuepqENnuoIrnKav0cMxUoy34ieoFdW8ak0Xtc/v9QFc0VIT66RMH+6p1/htZLACXlZ3YFncwmI4hKqAL6UJ+4qV6AsifZyUesQYsoVF5g4t4GUtmgdXgCP8rtoXtCl8WFFbKhKSHDyiGrQK74QtJ6hsHIY8Knzh1hKB6TZct13JYytGMEVRrRX+wsmgEjxbcFWmclGqhS+srLTo/lBUMBLK1SVHG/23Rfz0AejOQTIUBWgGmOvqyOsa6Ktmkqogrssd8ulZZALxGWosaBZrQMUZegUXzU+lFCAu3IlXQXzgVWfb8JzjVD73YmGgjtLnjl/xd8o1W5XxISXzUtWJYjlaQ7CIDUxBM9QMFDTjYxJLCaqipdQN4gbL1QbIgOndkC9DOlJjvKVKdx67uUirnCXLpHPwEKwBl6ngJWhfSI9LdkM0mJ+6qIEeKYQaGJugEa6jTAYZS7cnasoPpWVO3moKk8ZBWyExZUW0hIFSNhSpkegTRSQcajhHDBItQAnUJVqosSjqQouIRk1QDGKjTz30EBKj9GH+QfvLwUlNZvUIXYskOe39B0hPA3qKpoR82FfFfKn9Tq3kiw8mqzHPFqPQ8drpIIZEE1HMYFdHLMplPQ89Vd/VGGoDLNWyx0YFI6q+SEsiDhogLQQVclATGXFRUaQQI9JoQgO068A5fA+Y2dHPcg+mc1q50uSI3RIhOqmiku/bTyuJJmnizyCYkqzRPEQJjZBFfRSmI/Si+Gg/mQ8avAJf3If9nIfMQ26rgCVRDi5qndHg6yJuLaSDaKC6irw1VrQK2qEI65oOkW+7DX/gPppnvxQdasKig4WHQ8G771P6yvsdQYA1H9jnmNTvPyC2qGlLzb8VmpijIWhE83LxOXkskGggur0oZB7vHpsn0MxB14u2CkpdYrk0IHChasAqexDj5xdBAj3sK23x9f5CB+mw+p13Suu6V7F2pMPDd17D0G9dQ94pBJiu0EpSVXcB2FuvUOgAgaAmIE1jJZ+aCmaqwf9pHoXnRMlENStNWsq/Z4UgPT4PvKHPHPRy8dljtyJ7r5A5NFdwirjY1pp7fBZ+4nwgipyigZsE71VdHkoHZgzTGiMZGiNpjpE0RknSUZJkQhqjqbitN3P2E+G2e36NczZsp/3x38C2Z6A3GzRQB7Sv6ueQI5hwzCs06L2qCjYhOziF9sC7gBOkjLIq5NFX+5Djal4GkcDKuQhgfPiJ87j8Z2ChXGC9NTPiVTBWYtwQxAWvV/i1ivJxqG1iWmNIe16Wd9yEPngbTD8A7RnQLECS1hrYeCrc8y1O/M0mduxHfPofz+flz/4uW790MYl0cUhF9hZtrxWgjL/cXhNgvVoWmiWDo0gSyWdm6C0uITIUbkoFsoAHKTy8augM8zGl874iN70vqXbJHOTmsC7Bw5gZ55A8PldEtY6MJQZep31ErTQnYWm/LH/3o7D1S6wbn+ZJPzfO5vMm2XjUEM0h6HUN+/ds56Gdt3PPVJdzztvAFEvaW3+vfOZbz+Llz/w2O7YvkYw1xfmi1mOln+WOH3PTOXpYLlwiMpHQg2gMbn6OfGEeMSP4rlMEMREH1oJIVDml8Ovqg1llmUe8IurQbkbes33c32GdGoDLPNrJ6HXBxc4pa4WiZUIKjQzwG0lHpPujz6M3/wXnntnhVR9+Ime/8EmMbszxLANdDJ4Ug2U1KZvoLKe0meJg3qWXq44ctVU++U/P5pUXfp9HHj5AMmJxmkeAWWOLVqqJlJCkRMZRjtbi28u4uRmwm/A9RWysSUsZRFAfGyVKWsyTdx0+d4ynXjweq55u4hgxK5PLWjOHYckZtRmpBadGxAiLPcjUkjZszHw8aCLGQPfrl7D60Jd584efzpNfs5apZI/emW8Vt9wjUbSBoSlIIl6tqqTitNUwWNJgqYlhrt3TiRMfkKu+fi6vfu4t7D8wix026r0FI1Hv9QhA2leW3Zc1GgvdLtnUQXRt7NDwgcEu/GGhcmWLn1dc5mjg+PqbhmTzRkOeayRIlGYi5LnWvUoJ+I1Aljve++vruPQVPpQmgw9kesHz3D+bZmrJa5IaPBaDo/v3b2Dz2lt5y/d/gYXNs1w3ezdDkjCSJDTFamoUJ0KG0xRIDJoAXRfgjxD4SWMbcqi9rKsev0M+9LWn8IbnfZ/puUUxQ5aS9inIyyPSWf38byzK5mTTU5j1oT+SNKajvkKX6kG8D0Sn86FLtp1L1vNsnGiG6nmtMSDLtJboF01TWrq0yVHL6vHwAu8UYxMOzrXpLvUQZ1HxiG1I75tv5eT13+c111/ALSOP0N7bY7I1Qlu85D2lYYTUGGklSkKiVj1JbHRKrGLUIPjoSryqTdm+2Na1Z++RP/vaWbz1xbexsNhF0sLxakh7DwsddoBy1/56Qz69D29C0dr7qseRAvP5mAZlKrjA3DgPL3r3Aa793hxYS7ur9LLwfVgr88BJ5rnS6ynLHY+xCTfeNcf5b9nO7EKGkKNmhPzOTzPZ/QbP/eJTuMEcYO805NJktg0L3tIbb9KdaEm7lTCXJcxnVjrNhriRprjhlCUsC2pYxLLgDfMqzPbApS32k+kjx+2lMWnwWXGT/X3/h/OBXmt/6weP7uDeUC51VR926Tt9BV1CU6LiHSTWkKVWt/yv3XLVG3tc/KJ1dHv5Yf3ielg9JJh37pThVsp1Nx/kFe/aSTsdIh0z6tUiMztFf/QJzrn6DO5Zl7F4EB1vpCjI8JqEznTOw9+aY/+3Z5jb2qZzMHzAkbUN1p2ecvJzx+S0F01iEqN4j3MOMNIcTXRhwckdH57jpvfP0J3qIWmO+lRj2y+4lXJhqSV7g2HZGNVDU6IuaKC1Va3BqESOLGC88FNFfGA9kmaKmRzW1//5Lpk61OGPfu1Yur38sCmRwYJq7pWhVsqnv7GbV79nOzo2QdpqqGYO0xqT7K6/Y+MzOiy+YC1TexcZTVNpj1rtzOXs+Oge9nx6P+2dDbAbYXQzNIdBUp2ZmpddN+9k+7cPcdyLVwdW3Yna8ZZ4B3d9YVZuec8hpn+8DKaD2BzVYZW+uHAkHzjILhXUh0nEz0wFqgeLZlpl4wVNH4MKqniJbtbHd0tTGuvGePtH93FwNuOKN55Iljmcr8iEqkstXHKomfLBz+3gzR/Yjl27GtNsBN7AJujyFOy5keE/PIY9PY/1Cd3xBrPXTcm+yx6g9+AorH865ozTVcaOFuyIgkXVYVKLv+sajn7qvWTDVrttlcZIQ3Z/b4EfvGsfu67vAouYRjt0gjAURztEVKPk/Eom7AfMqa8rLIX5Keh2EGkIuQMb+XFHCci81yIqR5BILBQZUZvS2DTOBz4zpYdme/LXbz8NY7xmeeipKYSHQKuZcOnHfsq7PrKTZOMaJW2WHbpCIvn++0hXTdF50llkC0I62uLQn+5g/srdsPZczNnnQ+tYsCNo0lCxaWjTdV7VZPileVafO0KPEdn/4Bz3vG8H93+2A3mKSfehzqEuVTVNwSSBshZbT+VWEKBZwY4KbGITdHEWXZwF3Yj4vGiyKSl8wYfCWlGJc8XPWFC0iaqmNI+a4JNfOajTh34kX/izJ8hwy9DuOEQEa4Q0tbzxvXdy5Wd2kR61Bt9oIWIigI0FogPb4DhhaXwY21QW33Mf7U/sR05+Cax/JppMIkkTbCpiU8WkYAxGDJotAsssLHa5+f07ufdP95IvrEdOvwg59D38vgdUkglRn0rsBI4FltjtPeAD62SCFs310le1Jcyodpbwc4dCiTSMf4g4LbvJVVXLsZCQ9IvmTgTFGMGYMBfhxNI8ZhVfu3FOn/fff8DBmYyhVkojNYgRXvXWf+HKTz4UhGdb8fQNRsLBe+dgaT+6uoFf1aJ93RTtT+xBNr8U1j9PSVcj6TDSmiQZ24hprRaxaTUkZEeRk57Jj989z91va5NPvAD7tDepbHwuvrMQRhzSNYxu3ICY4XpXsRbci1+JzvKFZiqoFC2atVm3rIPMTsFqAmFQH3osVNd5KdK3QLN72l0PuSNpKEZVRKw6LI2jJuTmH0/zrNf+C9d96BzWrmqy5S238o83HaJx7AbNbVPE2kjHQ6/tQJ3YllPyjtBM8YtC94ptsO4ZsP4CFTssJC2ktQZZ2kHvR9+AtSeRnPAiVB2CiBhUjnmhyPhmJEnQ5gZIxgTv1WRT4nWE089exc+/djWf+M057DD4Ah5oJY7DOhMM/f0f/RHZgM/Qub2YteByH7gGB4JHVaUsa3mPeIeqJ+s5Tl4HE0OGHXt7stRRrCBqDaoNmpvW6D27p+Vpv3kLIw1h566M5nEb1EmKtRZjbSjh2lw2n9Rkcclx//6OSGMMP5/RveZh/MMpcu6FYFpCMo5tNske+CLcdzUv+MW13PGjr3EgnSQ57tmoawMipjmhuvZJgo/pVzKqsrxLxHXwTPCG953OLVMPl8W1QJVqvfF7JQ5mpQnEQldDaPYzu2KzVuDhQolNo7+LGEe9GqPaa+f65OOFu65Yx22Xb+KDrxmnN9Wms5zTbSu9DnTbRhiZ4MDssO7cm8DYBN22Je+JZB3odlV7+5flTb80yR1XnsLdHz+NZ51q0fHTkLuU/H13wrHnQeMoNY1V2GyK7LtvZ8Ps1Xzis8/lE9c9jWMeb9Cph+MwtgstCyZBbEMlaUAyqmZoEmbvJu943vSup7L6POW+ny7UU9q+jhzvH7W5aGCeq6wvGJjZXbLL1halsLJwrWVRicCkHLOqwXAzNIafcWzKkx+fkA6n8SPFxh0/hOiooBrNwkgojBusqHTnlXNPDi3JzUbKsZM5NI9Fjr0YWdwD65+KHVol+Z7v4Lb+Fb/0yxt4x/9+GRyzk++7A8zNeUgaaNYGl4e2VrGIbamkTcQtSPf2D8KOz/A/3/ccnvy2Eb7t97L4gBBNrNKzssi0chSuVVB80YlSVaWMhfk9mCLzyL2UVypaEsplCKF7tdvO8ECv63nCiS1++LGTjqDwUu/F1YHyNy5HO92MRjOl23FhImHVE1RWPwXjpiW/7S+Y5Hb+5KoLuPDicR7gdl1s9zC+KbOHQFKDUY+aBpgEfIZb2C1+9w/h/i9zykkzvO3rz2P1C9Fvzj4iS5qy9wdtwKHeFKVRLcnpFckER0lha9khXVNJk+AX9iPdLEIKHxUvMs1l30sl4EZiMRgaaYjEjz4pXUee/aWwMBRvMUAz8aAGaYyJ33sz/idX8ZwLx3jbR34F2byPm9o/0iYNGo0h2rNeGzosuu0z9B78JtixwEq7WRqNWc7cbHnJ5afxtNc+nW0T+/j69CEYHdGHvrMgC/e2kYYHTVVE+nrOVwwiffN7hVIUAcV7xaSi7Wl8dx50CHWZUnahaa25O4wkmFS4+/4l7ntwgTUTKc75/kl+ZYV2y/qsVfW4ajiA+SXHHffNI62UbNunGN7/Fd78/qfxrEs28hN/L0tLHR1NhmgjLOeexmjKX17/dKbv67H/wWWW53skaYN1R53AUaePMnp6i33JPN9Y3qZzh6DnhpjzhnuvmoW8Cy2tRl+LqamBINJXFy4GzaXa/iA1DVTtzIlfPojICZB1ygS64PkgBC31imkYvX+3kye85m5G0x7eO6Qox6nWWlw8A+s34pywr+pbXjHGsJwJHR1H2tsYW/h73n/Ti0if0uPvF37CqEm1aYeYj9eWyJ3NH79Hh49PZRNNEsbwWBbJ9cduHweWu9LNRJUGSx1or0rZ+cVZmb7uENLogk8hiVlItVjlCGxMieu0NrhMfwdO1ob5AzByMr6Xi0nSULX0WrSNBT+oYVAlGRrWXs/IoV4nBoxYh/RQa6zo38KhKOqkmgcWRXyY0rRg0ha6BF5TbpCHaTgYzkZ0ual0XJgUFcBG/KhLMKW5Zr5H5sFjyFXwWDxD2vbKUge6Ey3237HAtkt2ISyHU7ONUnjl3KnqkVs7ylrS4LPEihhV9Zn6uYeE8fPBOdVYfA4y9yEca+xiwqiSkKRDkDarvrySdSgyxdhOIHHSCZWyqTH0jUhp1Kqoz2DVaSzuPY8vvvDbPO+bT8I/MZXl2VxtKhjxJFIV04I+JoROE8i9J/eGroNuDlmS0l2TsP/Gednx+p24/XNI2kZlOGQvhAxGpFwldIQgkhR0livn0rRcnRMjgG1Ifv8XSTa8EkwzzHSIFGyCRrAZ2wWobfOwVUnfDOx1EY+KCppobPqj5NhRKRsjJY4jxfKlOfkVZPfOcf0Lf8jPf/NsJk5rip/PtJFabLw/07LkuZJn4aPmCrlaMiNkTUs+bFjY25V9H9jFgQ/th+V5JF0ODIxphuK6seVmEghkiT9yFKaoO9VSwDDHrzkizUl03w1kP/gD5MTfE0mHwoS8FhSordpvywneyFJoMXodetGKmQ6JI0tlRljN1YUHYg9vSOnycBjG4M1q5PTfonuv5ZZfuYdzrtvMyPFNWVrI1aahitb5aRcZQsxkA2+FzAtZR7V9sCfL27vM3rjA7D/Mkj+4AHZJJekBQ4gdAhsFGJZTxKbDMhPxKwnQq0miHbtqZjWk8Iqx4BORxirVhz4qOvUddOxJYEfqneL9/Y+ywuqmcsVVvRKn/XPTMjhETrUOgcJHZ6jmyFhCe2ePO166nZ/76mk0NzXFLznUwh2/dj/Z7h6No5tIK8yWu8VcsqkMf6gHdIEekvZUvUFlBGwrCNCksb0jib2z0UcbCz4wo/1kgtKVpInYFFw3rh8wxRhoCOfiFNNAmutVOztg6e6iICKHTSv8K4dg/q3DNApIksryttX8+GU/ZfMXH09jY4Pu/i75vJLPzJDP5FqraIVwmvh4XkZVW2Fc1DRVTANMKpgGiI2vi77bNoWkBYalSoBnlM03U6QtaI4bXdyHlM01QerShxEtYtahfrUIgTiQcrxKH2VSo6K7+yWjfXMeesQNEdVfpUj0NUddVyWdk/ZW5b4tW3ncV5+AE4tb9CA9FZPHKUwRsKpYkAYqSchMTIpIWpmsJFqblA+soM+UkQ1COgRtDgCwFU24J36ixbmHZHQi04mjEmYf9CTN2q2ZYmsEKlZE8zD5KHkxDRI7KmsrMFSPoDpVfi0DShu6GsqG0jgVIoowOP0kVRkwRyQNQmwsSedu4aFX38fEazfhlwMQVhqCpNGKLCI29IKLRSSR4nHiY3EEv4IBIuB6MHGMldR0dWl2Z5xY14TL4l3s+qeHOfOiR9h01omy4wZfjCZK3Oqj5cBkAmoJexRSVLWYtpCqo0EGFt+VO5eK8c2+1KhafKfx5MOvUjXqFK38cbGJgjoRXCj/mQxMirqOStqWzj9P0fmXBZBO0DDbAkkRkwpiNQjOVAHC2Djyb6jFMq2vosBlnk1nW014iH++ZjcAl6EJiMadWT09U78jm59/ot76YS07r8ubM/G+406VouGzz2Tre5bisoWqXalmo4e1FFXzsIV26mEpXh/NVmgfJgefhYM1DdS1FekI9OIKp5FaRE200rSUcmNRfbNckcmIr4/RitqGmlN+AYXvcvtvZcWSthBEro2vXWpfLZtOeB1Hn2vY/QNoTVT7ruLpBIBvRFZcXyYDJEvfSPpAwfmwuCOPEjeqKcNibFGVMC3jFJOBb0gQZCPAHXWIWMUkqCRRwGlthZWpFk1otd8lNAC7WAN2QTs7c8jR5xo2nYgutf+m8H8V0XVtXGX058O3IFwvF/5BgncuRth60/PAKGH921bVq3DSEkwk7qKSRMJjCeVYffG7pMHUSl+UVOZVXAMjSIJKGgKCKV7XEMyQYIeCtqXjSDKBpJOQjgvJCGKHwQ4H1to2pRBkcK79BIEMLuTxXnCZs8/5g8Qk3MDlwzdzqRquDWvwzOAeJH9w35vlcad15fzfNzq/P/Itrn+bGtW6uGr9ZlV1LrcTFEvLCiFrbQ+M1Jd9hZJRv8KZauy+fK4E4C31RWhGw3caTXUIkmFIRoNAzbBgWoJplAeqUQvL9SJaG+QLzY0B6hhBF/Z5e/7vSrL5zEzmDvwPENg6uHwM4DLxXIThQ5t+oou9N5rn/3ZinvIbXuf3Vcu7ig2Q3mkx2hkb0Wt7l2rTglKfztOq8l7GFb/CarzaLr/BUSTqyxLre3hMEKSxAfCbBEz0dyYpggQVy1nbZEmtDlv2J8c2orl9JOe+yjd/+fcTWepekl2+4U4u8rbQvoFFKsDWy5RLNdF3J7cl5709M2dd+DxxVvz9380hN5K0pLpBaphO+yyg1t0utR2B/YdQp/xUa5t8IyVUrvnsE5qUoai+sag+YywiA65Y6qPmhzFA1NxTARC6C9BZ9I3n/K4M/dd3pLqYv3v57c33cqkmfOTRNljSv8myeWn7tUy0PqQ77xzJv/auzO+6C0mahsZwLdE2tdZWK7W1wXGJl9ba6GWwgaR+81Lla7WIHleplI5e6hWJw5aQ1Sa9B3ZpHb5fS8quKO9D1bG7BHnXJ8f+HEO/8o7Unnpuz8933jL/1qErj7SI9jG3+KaX7HuCHLXhCnpcqPfegLv9b9U/ckcmnRlVFRMKrTZinWI9Eyuyt7X50p9hjbX2rx5RPfLzdLAUO7jBt845FiRTXAOqTjGojKyR9ISzktbTtkjzSc/GN7gp2zP31vk/mvzhv36L74AQAexl+hIzyu9Kj5/X+fkWB+9Hpx5AF/ZCdyFiMakmw0UOAyVSXxtaDFmXE+qm2C/Ut6muwtza7ywGdtWq92VQUK3WDNawZ20Xg2CSBIbGSVYdhdlwMnbTSZiJ0bZJ+V6+kH/80O+kX/r37ZGmtlv1nWhhmo13zJ2io+PPIuHJ4tkMrEUZtgZT+Gxqa8LExE12Wq0nLZSr2CwktTEvqclJfZTrgCKKVt6tRvgUk8fV4uDayhfpN4DQlJywZAwHPNyP4/scmvvnqbdMPlCa+DuRx9qv/7PsF37s1eiPv7TBcat/9ms96tcpcMr9cP+R/7zi3045Be6//7EfAxjbpOy4Xrn9quxI/6OFR9O6f5sA629QwR//H/t/QOD/xf984N91P/8XtEblP6/0hH8vb/l/APa7o9ndIRsJAAAAAElFTkSuQmCC';
 function pictureIcon(src) {
   return '<img class="ico" src="' + src + '" alt="" style="width:22px;height:22px;vertical-align:-6px;">';
@@ -5383,13 +5676,18 @@ function iconSvg(name) {
   if (!layers) return '';
   let d = '';
   for (const l of layers) {
-    d += '<path d="' + l[0] + '" fill="' + (l[1] || 'none') + '" stroke="' + (l[2] || 'none') + '" stroke-width="' + l[3] + '"/>';
+    d += '<path d="' + l[0] + '" fill="' + (l[1] || 'none') + '" stroke="' + (l[2] || 'none') + '" stroke-width="' + l[3] + '"' + (l[4] ? ' transform="' + l[4] + '"' : '') + '/>';
   }
   return '<svg class="ico" viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + d + '</svg>';
 }
 function setBtnLabel(btn, iconName, label) {
   btn.innerHTML = iconSvg(iconName) + label;
 }
+ICONS.savephone = ICONS.phone.map(function(l) { return [l[0], l[1], l[2], l[3], 'translate(-3.2 1) scale(0.88)']; }).concat([
+  ["M19 7v9", null, "#4CD964", 2.4],
+  ["M15.4 13l3.6 3.6 3.6-3.6", null, "#4CD964", 2.4]
+]);
+ICONS.globe = [["M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z","#1E5BD6",null,0],["M2 12h20",null,"#FFFFFF",1.5],["M12 2a4.6 10 0 1 0 0 20a4.6 10 0 1 0 0 -20z",null,"#FFFFFF",1.5],["M12 2v20",null,"#FFFFFF",1.5],["M4.2 6.8h15.6",null,"#FFFFFF",1.3],["M4.2 17.2h15.6",null,"#FFFFFF",1.3]];
 (function() {
   const map = {
     pauseAllBtn: ['pause', 'Pause All'],
@@ -5407,7 +5705,7 @@ function setBtnLabel(btn, iconName, label) {
     saveFolderBtn: ['folder', 'Save Folder'],
     uploadBtn: ['addfile', 'Upload .torrent']
   };
-  const filterIcons = { All: 'list', Downloading: 'download', Seeding: 'upload', Paused: 'pause', Stalled: 'stalled', Completed: 'check' };
+  const filterIcons = { All: 'list', Downloading: 'download', Seeding: 'upload', Paused: 'pause', Stalled: 'stalled', Completed: 'check', Direct: 'globe' };
   document.querySelectorAll('[data-filter]').forEach(function(btn) {
     setBtnLabel(btn, filterIcons[btn.dataset.filter] || 'list', btn.textContent);
   });
@@ -6259,6 +6557,7 @@ function setActiveFilter(filter) {
   });
   updateFilterLabels();
   render(lastTorrents);
+  if (typeof renderDirectCards === 'function') renderDirectCards();
 }
 updateFilterLabels();
 
@@ -6278,6 +6577,7 @@ function torrentMatchesFilter(t) {
     case 'Paused': return state.indexOf('paused') !== -1 || state.indexOf('missing files') !== -1;
     case 'Stalled': return state.indexOf('stalled') !== -1;
     case 'Completed': return percent >= 100 || state.indexOf('seeding') !== -1;
+    case 'Direct': return false;
     default: return true;
   }
 }
@@ -6323,6 +6623,7 @@ document.getElementById('clearTorrentSearchBtn').addEventListener('click', funct
 document.getElementById('sortModeSelect').addEventListener('change', function(e) {
   sortMode = e.target.value;
   render(lastTorrents);
+  if (typeof renderDirectCards === 'function') renderDirectCards();
 });
 
 // ---- Tracker Host sidebar (same behaviour as the app's tracker panel) ----
@@ -6509,7 +6810,7 @@ function render(torrents) {
       : '';
     const stateHtml = isMissing
       ? '<span style="color:#FF5252;font-weight:bold;">' + escapeHtml(t.state) + '</span>'
-      : (isStalled ? '<span style="color:#FFC107;font-weight:bold;">' + escapeHtml(t.state) + '</span>' : escapeHtml(t.state));
+      : '<span style="color:#FFC107;font-weight:bold;">' + escapeHtml(t.state) + '</span>';
     const missingHint = isMissing
       ? '<div class="meta" style="color:#FFC107;">Files were deleted or moved. Try Force Recheck.</div>'
       : '';
@@ -6565,7 +6866,7 @@ async function doRemove(index, deleteFiles) {
 function toggleTorrentSelected(index, checked) {
   if (checked) selectedTorrents.add(index); else selectedTorrents.delete(index);
   const cnt = document.getElementById('selCount');
-  if (cnt) cnt.textContent = selectedTorrents.size + ' selected';
+  if (cnt) cnt.textContent = (selectedTorrents.size + dSelected.size) + ' selected';
 }
 
 // Feature: Select All / Select None, same as the app's own Select All /
@@ -6577,14 +6878,18 @@ function selectAllVisibleTorrents() {
 
   const visible = sortTorrents(lastTorrents.filter(torrentMatchesFilter));
   selectedTorrents = new Set(visible.map(function(t) { return t.index; }));
+  dSelected = new Set(dSortList(dRows.filter(directVisible)).map(function(r) { return r.id; }));
   render(lastTorrents);
+  renderDirectCards();
 }
 
 function selectNoneTorrents() {
   if (!selectMode) return;
 
   selectedTorrents.clear();
+  dSelected.clear();
   render(lastTorrents);
+  renderDirectCards();
 }
 
 // Long-press a torrent card to start selecting (the Select Torrents
@@ -6597,9 +6902,11 @@ var pressStartTime = 0;
 function enterSelectModeWith(index) {
   selectMode = true;
   selectedTorrents = new Set([index]);
+  dSelected = new Set();
   setBtnLabel(document.getElementById('selectModeBtn'), 'select', 'Exit Select Mode');
   document.getElementById('selectActionsRow').style.display = 'flex';
   render(lastTorrents);
+  renderDirectCards();
 }
 
 (function() {
@@ -6673,6 +6980,8 @@ function enterSelectModeWith(index) {
   more.addEventListener('click', function(e) {
     e.stopPropagation();
     moveMenu.style.display = 'none';
+    // "Share All Links" only when torrents and direct downloads are both ticked.
+    document.getElementById('selShareAllBtn').style.display = (selectedTorrents.size > 0 && dSelected.size > 0) ? 'flex' : 'none';
     menu.style.display = (menu.style.display === 'flex') ? 'none' : 'flex';
   });
   // "Move" opens a second small menu right under the main one.
@@ -6696,7 +7005,7 @@ function enterSelectModeWith(index) {
   });
   setInterval(function() {
     if (!selectMode) { closeMenu(); return; }
-    document.getElementById('selCount').textContent = selectedTorrents.size + ' selected';
+    document.getElementById('selCount').textContent = (selectedTorrents.size + dSelected.size) + ' selected';
   }, 200);
 })();
 
@@ -6727,9 +7036,11 @@ document.getElementById('selectModeBtn').addEventListener('click', function() {
   const apply = function() {
     selectMode = !selectMode;
     selectedTorrents.clear();
+    dSelected.clear();
     setBtnLabel(document.getElementById('selectModeBtn'), 'select', selectMode ? 'Exit Select Mode' : 'Select Torrents');
     document.getElementById('selectActionsRow').style.display = selectMode ? 'flex' : 'none';
     render(lastTorrents);
+    renderDirectCards();
   };
   if (selectMode) keepScrollWhile(apply); else apply();
 });
@@ -6743,7 +7054,8 @@ document.getElementById('selectModeBtn').addEventListener('click', function() {
 // server keeps the order (shared with the app) and "Queue Order" sort
 // shows it, so switch to that sort if another one is active.
 async function queueMove(dir) {
-  if (selectedTorrents.size === 0) { alert('No torrents selected'); return; }
+  if (dSelected.size > 0) await dQueueMove(dir);
+  if (selectedTorrents.size === 0) { if (dSelected.size === 0) alert('No torrents selected'); return; }
 
   const visible = sortTorrents(lastTorrents.filter(torrentMatchesFilter)).map(function(t) { return t.index; });
 
@@ -6768,7 +7080,8 @@ async function queueMove(dir) {
 }
 
 async function batchAction(kind) {
-  if (selectedTorrents.size === 0) { alert('No torrents selected'); return; }
+  const dSel = (kind === 'pause' || kind === 'resume') ? dSelectedRows() : [];
+  if (selectedTorrents.size === 0 && dSel.length === 0) { alert('No torrents selected'); return; }
 
   const endpoints = {
     recheck: '/api/force_recheck/',
@@ -6781,15 +7094,18 @@ async function batchAction(kind) {
 
   const indexes = Array.from(selectedTorrents).sort(function(a, b) { return a - b; });
 
+  for (const r of dSel) await dRowAct(r, kind);
   for (const index of indexes) {
     try { await api(endpoint + index, { method: 'POST' }); } catch (e) {}
   }
 
   selectedTorrents.clear();
+  dSelected.clear();
   selectMode = false;
   setBtnLabel(document.getElementById('selectModeBtn'), 'select', 'Select Torrents');
   document.getElementById('selectActionsRow').style.display = 'none';
   refresh();
+  directRefresh();
 }
 
 // Remove Selected - same "Cancel / Remove Torrent Only / Remove +
@@ -6798,13 +7114,17 @@ async function batchAction(kind) {
 // a lower index first would shift every index above it still waiting
 // to be removed in this same loop.
 async function batchRemove(deleteFiles) {
-  if (selectedTorrents.size === 0) { alert('No torrents selected'); return; }
+  const dSel = dSelectedRows();
+  if (selectedTorrents.size === 0 && dSel.length === 0) { alert('No torrents selected'); return; }
 
-  const count = selectedTorrents.size;
+  const count = selectedTorrents.size + dSel.length;
+  const noun = dSel.length > 0 ? 'item(s)' : 'torrent(s)';
   const message = deleteFiles
-    ? 'Remove ' + count + ' selected torrent(s) AND delete their downloaded files?'
-    : 'Remove ' + count + ' selected torrent(s)? Downloaded files are kept.';
+    ? 'Remove ' + count + ' selected ' + noun + ' AND delete their downloaded files?'
+    : 'Remove ' + count + ' selected ' + noun + '? Downloaded files are kept.';
   if (!confirm(message)) return;
+
+  for (const r of dSel) await dRowAct(r, 'delete', deleteFiles);
 
   const indexes = Array.from(selectedTorrents).sort(function(a, b) { return b - a; });
 
@@ -6815,10 +7135,12 @@ async function batchRemove(deleteFiles) {
   }
 
   selectedTorrents.clear();
+  dSelected.clear();
   selectMode = false;
   setBtnLabel(document.getElementById('selectModeBtn'), 'select', 'Select Torrents');
   document.getElementById('selectActionsRow').style.display = 'none';
   refresh();
+  directRefresh();
 }
 
 // Each of Global Statistics/Execution Log/Online Search/Save Folder/RSS
@@ -6836,6 +7158,7 @@ function closeAllFeaturePanels() {
   closeSaveFolder();
   closeRss();
   closeLibrary();
+  if (typeof closeDirectPanels === 'function') closeDirectPanels();
 
   // Also close the torrent Files/details overlay, same reason - it is
   // itself a full-screen overlay (see .overlayPanel) that would
@@ -12042,6 +12365,2269 @@ function showRefreshToast(text, bad) {
   setInterval(updateFloatButtons, 300);
 
 })();
+
+// =====================================================================
+// Direct downloads (HTTP / HTTPS). Same engine as the app's Direct
+// Download screens; every call goes to /api/direct/<name>.
+// =====================================================================
+let directItems = [];
+let directSettings = { unlimited: false, customConnections: 8, maxSimultaneous: 3, speedLimitKBps: 0, autoRetry: true, maxRetries: 5, defaultFolder: '', autoResume: true, networkMode: 'follow' };
+let directDefaultFolder = '';
+let directBusy = false;
+let directDetailsId = null;
+let directDetailsGroup = '';
+let directTab = 0;
+let dCardOrder = null;
+let dSelected = new Set();
+let dSuppressClickUntil = 0;
+let dDetBuilt = false;
+let dDetItem = null;
+let dRadioSeq = 0;
+const D_TABS = [['General', 'general'], ['Files', 'files'], ['Peers', 'peers'], ['Trackers', 'trackers'], ['Web Seeds', 'webseeds'], ['Swarm', 'swarm'], ['Pieces', 'pieces'], ['Statistics', 'statistics'], ['Comment', 'comment']];
+
+function dSize(b) {
+  b = Number(b) || 0;
+  if (b < 1024) return b + ' B';
+  const u = ['KB', 'MB', 'GB', 'TB'];
+  let v = b, i = -1;
+  do { v = v / 1024; i++; } while (v >= 1024 && i < 3);
+  return (v >= 100 ? v.toFixed(0) : (v >= 10 ? v.toFixed(1) : v.toFixed(2))) + ' ' + u[i];
+}
+function dSpeed(b) { return dSize(b) + '/s'; }
+function dEta(sec) {
+  sec = Number(sec);
+  if (!(sec >= 0)) return '--';
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = Math.floor(sec % 60);
+  if (h > 0) return h + 'h ' + m + 'm';
+  if (m > 0) return m + 'm ' + s + 's';
+  return s + 's';
+}
+function dDate(ms) { return ms > 0 ? new Date(ms).toLocaleString() : '-'; }
+function dPct(it) {
+  const p = Number(it.percent);
+  if (!(p >= 0)) return it.status === 'COMPLETED' ? '100%' : '...';
+  return p >= 100 ? '100%' : p.toFixed(1) + '%';
+}
+function dPrioName(n) { return n === 2 ? 'High' : (n === 0 ? 'Low' : 'Normal'); }
+
+async function dApi(name, body) {
+  const opts = (body === undefined) ? undefined : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  const res = await api('/api/direct/' + name, opts);
+  return res.json();
+}
+
+let dToastTimer = null;
+function dToast(msg) {
+  let el = document.getElementById('dToast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'dToast';
+    el.style.cssText = 'position:fixed;left:50%;bottom:70px;transform:translateX(-50%);background:#2B2E36;color:#fff;padding:10px 18px;border-radius:12px;z-index:100001;max-width:86%;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,0.5);';
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.style.display = 'block';
+  if (dToastTimer) clearTimeout(dToastTimer);
+  dToastTimer = setTimeout(function() { el.style.display = 'none'; }, 2600);
+}
+
+// ---------------- the list on the main page ----------------
+const D_STREAM_HELP = 'Downloads the file from the start, in order, so you can play it before it finishes. Slower than using all connections evenly. Off by default. (Needs a server that supports ranges.)';
+const D_STREAM_NO_RANGES = "This server doesn't support range requests, so streaming isn't possible.";
+
+function dSortList(list) {
+  // None / Queue Order: the one that starts first is at the top (priority first, then the place in the queue).
+  const base = list.slice().sort(function(a, b) {
+    const pa = a.priority || 0, pb = b.priority || 0;
+    if (pa !== pb) return pb - pa;
+    return (a.queue || 0) - (b.queue || 0);
+  });
+  const byDate = function(desc) { return list.slice().sort(function(a, b) { return desc ? b.created - a.created : a.created - b.created; }); };
+  const pct = function(x) { return x.percent >= 0 ? x.percent : 0; };
+  const nm = function(x) { return String(x.name).toLowerCase(); };
+  const stt = function(x) { return String(x.statusLabel).toLowerCase(); };
+  switch (sortMode) {
+    case 'Name (A-Z)': return base.sort(function(a, b) { return nm(a).localeCompare(nm(b)); });
+    case 'Name (Z-A)': return base.sort(function(a, b) { return nm(b).localeCompare(nm(a)); });
+    case 'Size (Largest First)': return base.sort(function(a, b) { return (b.total || 0) - (a.total || 0); });
+    case 'Size (Smallest First)': return base.sort(function(a, b) { return (a.total || 0) - (b.total || 0); });
+    case 'Date Added (Newest First)': return byDate(true);
+    case 'Date Added (Oldest First)': return byDate(false);
+    case 'Progress (Highest First)': return base.sort(function(a, b) { return pct(b) - pct(a); });
+    case 'Progress (Lowest First)': return base.sort(function(a, b) { return pct(a) - pct(b); });
+    case 'Status (A-Z)': return base.sort(function(a, b) { return stt(a).localeCompare(stt(b)); });
+    case 'Status (Z-A)': return base.sort(function(a, b) { return stt(b).localeCompare(stt(a)); });
+    default: return base;
+  }
+}
+
+function directVisible(it) {
+  if (typeof trackerFilter !== 'undefined' && trackerFilter) return false;
+  const q = (typeof torrentSearchQuery === 'string' ? torrentSearchQuery : '').trim().toLowerCase();
+  if (q && String(it.searchText || it.name).toLowerCase().indexOf(q) === -1) return false;
+  switch (activeFilter) {
+    case 'Downloading': return it.status === 'CHECKING' || it.status === 'QUEUED' || (it.status === 'DOWNLOADING' && it.speed > 0);
+    case 'Stalled': return (it.status === 'DOWNLOADING' && !(it.speed > 0)) || it.status === 'FAILED';
+    case 'Paused': return it.status === 'PAUSED';
+    case 'Completed': return it.status === 'COMPLETED';
+    case 'All': case 'Direct': return true;
+    default: return false;
+  }
+}
+
+function dCardHtml(it) {
+  return '<div class="card dcard" data-did="' + escapeHtml(it.id) + '">' +
+    '<label class="meta dSelLabel" style="display:none;"><input type="checkbox" class="dSelCheck"> Select</label>' +
+    '<div class="dTags"><span class="dTag dTagBlue">' + iconSvg('directlink') + 'DIRECT</span><span class="dTag" data-f="prio"></span><span class="dTag" data-f="stag" style="background:#2E7D32;display:none;">Streaming</span></div>' +
+    '<div class="name" data-f="name"></div>' +
+    '<div class="meta" data-f="status"></div>' +
+    '<div class="bar"><div class="fill" data-f="fill"></div><span class="barText" data-f="pct"></span></div>' +
+    '<div class="meta" data-f="ready" style="display:none;"></div>' +
+    '<div class="meta" data-f="line1"></div>' +
+    '<div class="meta" data-f="line2"></div>' +
+    '<div class="meta" data-f="note" style="color:#FFC107;"></div>' +
+    '<div class="actions">' +
+      '<button data-act="stream" style="background:#2E7D32;border-color:#66BB6A;color:#fff;">' + iconSvg('stream') + 'Stream</button>' +
+      '<button data-act="pause">' + iconSvg('pause') + 'Pause</button>' +
+      '<button data-act="resume">' + iconSvg('play') + 'Resume</button>' +
+      '<button class="secondary" data-act="details">' + iconSvg('general') + 'Details</button>' +
+      '<button class="secondary" data-act="retry">' + iconSvg('refresh') + 'Retry</button>' +
+      '<button class="secondary" data-act="save">' + iconSvg('savephone') + 'Save to this device</button>' +
+      '<button class="secondary" data-act="cancel">' + iconSvg('selectnone') + 'Cancel</button>' +
+      '<button class="danger" data-act="delete">' + iconSvg('trashred') + 'Delete</button>' +
+    '</div>' +
+  '</div>';
+}
+
+function dSetText(el, text) { if (el && el.textContent !== text) el.textContent = text; }
+
+// ---- all files chosen from one ZIP are one card
+let dRows = [];
+
+function dZipTitle(url) {
+  let n = String(url || '').split('#')[0].split('?')[0];
+  while (n.length > 0 && n.charAt(n.length - 1) === '/') n = n.slice(0, -1);
+  n = n.substring(n.lastIndexOf('/') + 1);
+  try { n = decodeURIComponent(n.replace(/\+/g, '%2B')); } catch (e) {}
+  return n || 'ZIP file';
+}
+
+function dMakeGroupRow(g, members) {
+  members = members.slice().sort(function(a, b) { return a.zipLocal - b.zipLocal; });
+  let live = members.filter(function(m) { return m.status !== 'CANCELLED'; });
+  if (live.length === 0) live = members;
+  const has = function(st) { return live.some(function(m) { return m.status === st; }); };
+  let status;
+  if (has('DOWNLOADING')) status = 'DOWNLOADING';
+  else if (has('CHECKING')) status = 'CHECKING';
+  else if (has('QUEUED')) status = 'QUEUED';
+  else if (has('PAUSED')) status = 'PAUSED';
+  else if (has('FAILED')) status = 'FAILED';
+  else if (live.every(function(m) { return m.status === 'COMPLETED'; })) status = 'COMPLETED';
+  else status = live[0].status;
+  let total = 0, done = 0, speed = 0, finished = 0;
+  let created = members[0].created;
+  members.forEach(function(m) { if (m.created < created) created = m.created; });
+  live.forEach(function(m) {
+    if (m.total > 0) total += m.total;
+    done += m.done;
+    if (m.status === 'DOWNLOADING') speed += m.speed;
+    if (m.status === 'COMPLETED') finished++;
+  });
+  const failed = live.filter(function(m) { return m.status === 'FAILED'; });
+  const failErr = failed.length > 0 ? (failed[0].error || 'unknown error') : '';
+  const labels = { QUEUED: 'Queued', CHECKING: 'Checking the link...', DOWNLOADING: 'Downloading', PAUSED: 'Paused', COMPLETED: 'Completed', CANCELLED: 'Cancelled' };
+  const statusLabel = status === 'FAILED' ? 'Failed: ' + failErr : (labels[status] || status);
+  const allCancelled = members.every(function(m) { return m.status === 'CANCELLED'; });
+  return {
+    isGroup: true, id: 'g:' + g, group: g, members: members, live: live,
+    name: dZipTitle(members[0].url),
+    searchText: dZipTitle(members[0].url) + ' ' + members.map(function(m) { return m.name; }).join(' '),
+    status: status, statusLabel: statusLabel,
+    total: total, done: done, speed: speed, finished: finished,
+    percent: total > 0 ? Math.round(done * 1000 / total) / 10 : -1,
+    eta: (speed > 0 && total > done) ? Math.floor((total - done) / speed) : -1,
+    created: created, failedCount: failed.length, failedError: failErr,
+    priority: members.reduce(function(m, x) { return Math.max(m, x.priority || 0); }, 0),
+    queue: members.reduce(function(m, x) { return Math.min(m, x.queue || 0); }, members[0].queue || 0),
+    canPause: members.some(function(m) { return m.canPause; }),
+    canResume: members.some(function(m) { return m.canResume; }),
+    canCancel: members.some(function(m) { return m.canCancel; }),
+    canRetry: failed.length > 0 || allCancelled
+  };
+}
+
+function dBuildRows(items) {
+  const rows = [];
+  const groups = {};
+  const order = [];
+  items.forEach(function(it) {
+    if (it.zipEntry && it.zipGroup) {
+      if (!groups[it.zipGroup]) { groups[it.zipGroup] = []; order.push(it.zipGroup); }
+      groups[it.zipGroup].push(it);
+    } else {
+      rows.push(it);
+    }
+  });
+  order.forEach(function(g) { rows.push(dMakeGroupRow(g, groups[g])); });
+  return rows;
+}
+
+function dGroupCardHtml(g) {
+  return '<div class="card dcard" data-did="' + escapeHtml(g.id) + '">' +
+    '<label class="meta dSelLabel" style="display:none;"><input type="checkbox" class="dSelCheck"> Select</label>' +
+    '<div class="dTags"><span class="dTag dTagBlue">' + iconSvg('directlink') + 'DIRECT</span><span class="dTag" data-f="ztag" style="background:#0277BD;"></span></div>' +
+    '<div class="name" data-f="name"></div>' +
+    '<div class="meta" data-f="status"></div>' +
+    '<div class="bar"><div class="fill" data-f="fill"></div><span class="barText" data-f="pct"></span></div>' +
+    '<div class="meta" data-f="line1"></div>' +
+    '<div class="meta" data-f="line2"></div>' +
+    '<div class="meta" data-f="note" style="color:#FFC107;"></div>' +
+    '<div class="actions">' +
+      '<button data-act="pause">' + iconSvg('pause') + 'Pause</button>' +
+      '<button data-act="resume">' + iconSvg('play') + 'Resume</button>' +
+      '<button class="secondary" data-act="details">' + iconSvg('files') + 'Files</button>' +
+      '<button class="secondary" data-act="retry">' + iconSvg('refresh') + 'Retry</button>' +
+      '<button class="secondary" data-act="cancel">' + iconSvg('selectnone') + 'Cancel</button>' +
+      '<button class="danger" data-act="delete">' + iconSvg('trashred') + 'Delete</button>' +
+    '</div>' +
+  '</div>';
+}
+
+function dUpdateGroupCard(card, g) {
+  const f = function(n) { return card.querySelector('[data-f="' + n + '"]'); };
+  dSetText(f('name'), g.name);
+  dSetText(f('ztag'), 'ZIP · ' + g.live.length + (g.live.length === 1 ? ' file' : ' files'));
+  const st = f('status');
+  dSetText(st, g.statusLabel);
+  st.style.color = g.status === 'FAILED' ? '#FF5252' : '#FFC107';
+  const fill = f('fill');
+  const w = (g.percent >= 0 && g.percent < 100) ? g.percent : 0;
+  if (fill.style.width !== w + '%') fill.style.width = w + '%';
+  dSetText(f('pct'), dPct(g));
+  dSetText(f('line1'), g.finished + ' of ' + g.live.length + ' finished  ·  ' + dSize(g.done) + ' of ' + (g.total > 0 ? dSize(g.total) : '?'));
+  const l2 = f('line2');
+  if (g.live.some(function(m) { return m.status === 'DOWNLOADING'; })) {
+    dSetText(l2, '↓ ' + dSpeed(g.speed) + '   ETA ' + dEta(g.eta));
+    l2.style.display = '';
+  } else {
+    l2.style.display = 'none';
+  }
+  const n = f('note');
+  const note = (g.failedCount > 0 && g.status !== 'FAILED') ? g.failedCount + (g.failedCount === 1 ? ' file failed: ' : ' files failed: ') + g.failedError : '';
+  dSetText(n, note);
+  n.style.display = note ? '' : 'none';
+  const show = function(act, on, enabled) {
+    const b = card.querySelector('[data-act="' + act + '"]');
+    if (!b) return;
+    b.style.display = on ? '' : 'none';
+    b.disabled = !enabled;
+    b.style.opacity = enabled ? '' : '0.4';
+  };
+  show('pause', true, g.canPause);
+  show('resume', true, g.canResume);
+  show('details', true, true);
+  show('retry', g.canRetry, g.canRetry);
+  show('cancel', true, g.canCancel);
+  show('delete', true, true);
+}
+
+async function dGroupAct(g, action, extra) {
+  const body = { group: g.group, action: action };
+  if (extra) for (const k in extra) body[k] = extra[k];
+  const d = await dApi('group_action', body);
+  if (!d.ok) dToast(d.error || 'Failed');
+  directRefresh();
+}
+
+function dGroupCardAction(id, act) {
+  const g = dRows.find(function(x) { return x.id === id; });
+  if (!g) return;
+  if (act === 'pause' || act === 'resume' || act === 'retry') dGroupAct(g, act);
+  else if (act === 'details') openDirectDetails(g.live[0].id, 1);
+  else if (act === 'cancel') {
+    webChoice('Direct download', g.name, [
+      { icon: 'selectnone', label: 'Cancel the unfinished files', hint: 'Stops them and deletes the parts already downloaded. Finished files stay.' },
+      { icon: 'play', label: 'Keep downloading', hint: 'Nothing changes' }
+    ], function(which) { if (which === 0) dGroupAct(g, 'cancel'); });
+  } else if (act === 'delete') {
+    webChoice('Direct download', g.name, [
+      { icon: 'trashred', label: 'Remove from the list only', hint: 'Finished files stay on the device' },
+      { icon: 'trashred', label: 'Remove + delete the finished files', hint: 'Unfinished files are discarded either way' }
+    ], function(which) { dGroupAct(g, 'delete', { deleteFile: which === 1 }); });
+  }
+}
+
+function dUpdateCard(card, it) {
+  const f = function(n) { return card.querySelector('[data-f="' + n + '"]'); };
+  dSetText(f('name'), it.name);
+  const st = f('status');
+  dSetText(st, it.statusLabel);
+  st.style.color = it.status === 'FAILED' ? '#FF5252' : '#FFC107';
+  const p = f('prio');
+  dSetText(p, it.priorityName);
+  const fill = f('fill');
+  const w = (it.percent >= 0 && it.percent < 100) ? it.percent : 0;
+  if (fill.style.width !== w + '%') fill.style.width = w + '%';
+  dSetText(f('pct'), dPct(it));
+  let l1 = 'Size: ' + (it.total > 0 ? dSize(it.total) : 'Unknown') + '   Downloaded: ' + dSize(it.done);
+  if (it.status === 'DOWNLOADING') l1 += '   ↓ ' + dSpeed(it.speed) + '   ETA ' + dEta(it.eta);
+  dSetText(f('line1'), l1);
+  dSetText(f('line2'), 'Connections: ' + it.connLabel + (it.active > 0 ? '   Active: ' + it.active : ''));
+  const stg = f('stag');
+  if (stg) stg.style.display = it.stream ? '' : 'none';
+  const rd = f('ready');
+  if (rd) {
+    dSetText(rd, it.stream ? 'Ready to play: first ' + dSize(it.ready) : '');
+    rd.style.display = it.stream ? '' : 'none';
+  }
+  const n = f('note');
+  dSetText(n, it.note || '');
+  n.style.display = it.note ? '' : 'none';
+  const show = function(act, on, enabled) {
+    const b = card.querySelector('[data-act="' + act + '"]');
+    if (!b) return;
+    b.style.display = on ? '' : 'none';
+    b.disabled = !enabled;
+    b.style.opacity = enabled ? '' : '0.4';
+  };
+  show('stream', it.canPlay, true);
+  show('pause', true, it.canPause);
+  show('resume', true, it.canResume);
+  show('details', true, true);
+  show('retry', it.canRetry, it.canRetry);
+  show('save', it.canOpen, it.canOpen);
+  show('cancel', true, it.canCancel);
+  show('delete', true, true);
+}
+
+function renderDirectCards() {
+  const host = document.getElementById('directList');
+  if (!host) return;
+  dRows = dBuildRows(directItems);
+  const vis = dSortList(dRows.filter(directVisible));
+  const key = vis.map(function(i) { return i.id; }).join(',');
+  if (key !== dCardOrder) {
+    dCardOrder = key;
+    host.innerHTML = vis.map(function(r) { return r.isGroup ? dGroupCardHtml(r) : dCardHtml(r); }).join('');
+  }
+  vis.forEach(function(it) {
+    const card = host.querySelector('[data-did="' + it.id + '"]');
+    if (!card) return;
+    if (it.isGroup) dUpdateGroupCard(card, it); else dUpdateCard(card, it);
+  });
+  dSyncSelection(host);
+}
+
+// Tick boxes of the Direct cards follow the page's selection mode (the one torrents use).
+function dSyncSelection(host) {
+  if (!selectMode && dSelected.size > 0) dSelected.clear();
+  const have = {};
+  dRows.forEach(function(r) { have[r.id] = true; });
+  Array.from(dSelected).forEach(function(id) { if (!have[id]) dSelected.delete(id); });
+  host.querySelectorAll('.dcard').forEach(function(card) {
+    const lab = card.querySelector('.dSelLabel');
+    if (!lab) return;
+    lab.style.display = selectMode ? '' : 'none';
+    const cb = lab.querySelector('input');
+    const on = dSelected.has(card.dataset.did);
+    if (cb.checked !== on) cb.checked = on;
+  });
+}
+
+function dSelectedRows() {
+  return dRows.filter(function(r) { return dSelected.has(r.id); });
+}
+
+async function directRefresh() {
+  if (directBusy) return;
+  directBusy = true;
+  try {
+    const d = await dApi('list');
+    if (d && d.ok) {
+      directItems = d.items;
+      directSettings = d.settings;
+      directDefaultFolder = d.defaultFolder;
+      renderDirectCards();
+    }
+    if (directDetailsId) await directDetailsTick();
+  } catch (e) {
+  } finally {
+    directBusy = false;
+  }
+}
+
+function directAskDelete(it) {
+  webChoice('Direct download', it.name, [
+    { icon: 'trashred', label: 'Remove from the list only', hint: 'The downloaded file stays on the device' },
+    { icon: 'trashred', label: 'Remove + delete the file', hint: 'Deletes the downloaded file too' }
+  ], async function(which) {
+    await dApi('action', { id: it.id, action: 'delete', deleteFile: which === 1 });
+    if (directDetailsId === it.id) closeDirectDetails();
+    directRefresh();
+  });
+}
+
+function directAskCancel(it) {
+  webChoice('Direct download', it.name, [
+    { icon: 'selectnone', label: 'Cancel this download', hint: 'Stops it and deletes the part already downloaded' },
+    { icon: 'play', label: 'Keep downloading', hint: 'Nothing changes' }
+  ], async function(which) {
+    if (which !== 0) return;
+    await dApi('action', { id: it.id, action: 'cancel' });
+    directRefresh();
+  });
+}
+
+function dSaveToDevice(id) {
+  const a = document.createElement('a');
+  a.href = '/api/direct/file?id=' + encodeURIComponent(id);
+  a.download = '';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+async function dSimpleAct(id, action) {
+  const d = await dApi('action', { id: id, action: action });
+  if (!d.ok) dToast(d.error || 'Failed');
+  directRefresh();
+}
+
+function dCardAction(id, act) {
+  if (String(id).indexOf('g:') === 0) { dGroupCardAction(id, act); return; }
+  const it = directItems.find(function(x) { return x.id === id; });
+  if (!it) return;
+  if (act === 'pause' || act === 'resume' || act === 'retry') dSimpleAct(id, act);
+  else if (act === 'details') openDirectDetails(id);
+  else if (act === 'stream') directPlay(id);
+  else if (act === 'save') dSaveToDevice(id);
+  else if (act === 'cancel') directAskCancel(it);
+  else if (act === 'delete') directAskDelete(it);
+}
+
+document.getElementById('directList').addEventListener('click', function(e) {
+  const b = e.target.closest ? e.target.closest('button[data-act]') : null;
+  if (!b || b.disabled) return;
+  const card = b.closest('.dcard');
+  if (card) dCardAction(card.dataset.did, b.dataset.act);
+});
+
+// ---------------- Direct cards in the selection mode (same mode as torrents) ----------------
+function toggleDirectSelected(id, on) {
+  if (on === undefined) on = !dSelected.has(id);
+  if (on) dSelected.add(id); else dSelected.delete(id);
+  renderDirectCards();
+  const cnt = document.getElementById('selCount');
+  if (cnt) cnt.textContent = (selectedTorrents.size + dSelected.size) + ' selected';
+}
+
+function enterSelectModeWithDirect(id) {
+  selectMode = true;
+  selectedTorrents = new Set();
+  dSelected = new Set([id]);
+  dSuppressClickUntil = Date.now() + 700;
+  setBtnLabel(document.getElementById('selectModeBtn'), 'select', 'Exit Select Mode');
+  document.getElementById('selectActionsRow').style.display = 'flex';
+  render(lastTorrents);
+  renderDirectCards();
+}
+
+(function() {
+  const host = document.getElementById('directList');
+  let timer = null;
+  function cancel() { if (timer) { clearTimeout(timer); timer = null; } }
+  host.addEventListener('touchstart', function(e) {
+    if (selectMode) return;
+    if (e.target.closest('button, a, input, video, audio')) return;
+    const card = e.target.closest('.dcard[data-did]');
+    if (!card) return;
+    const id = card.dataset.did;
+    timer = setTimeout(function() { timer = null; enterSelectModeWithDirect(id); }, 420);
+  }, { passive: true });
+  ['touchend', 'touchmove', 'touchcancel'].forEach(function(ev) { host.addEventListener(ev, cancel, { passive: true }); });
+  host.addEventListener('change', function(e) {
+    const cb = e.target.closest ? e.target.closest('.dSelCheck') : null;
+    if (!cb) return;
+    const card = cb.closest('.dcard');
+    if (card) toggleDirectSelected(card.dataset.did, cb.checked);
+  });
+  host.addEventListener('click', function(e) {
+    if (Date.now() < dSuppressClickUntil) return;
+    if (e.target.closest('button, a, input, label, video, audio, select, textarea, summary, details')) return;
+    const selTxt = window.getSelection ? String(window.getSelection()) : '';
+    if (selTxt) return;
+    const card = e.target.closest('.dcard[data-did]');
+    if (!card) return;
+    // Selecting: a tap ticks or unticks the card. Otherwise a tap opens it, like a torrent card.
+    if (selectMode) toggleDirectSelected(card.dataset.did);
+    else dCardAction(card.dataset.did, 'details');
+  });
+})();
+
+async function dRowAct(r, action, deleteFile) {
+  try {
+    if (r.isGroup) await dApi('group_action', { group: r.group, action: action, deleteFile: !!deleteFile });
+    else await dApi('action', { id: r.id, action: action, deleteFile: !!deleteFile });
+  } catch (e) {}
+}
+
+// Move the ticked Direct cards in the queue; priority still comes first, so a move stays inside its priority.
+async function dQueueMove(dir) {
+  const isSel = function(r) { return dSelected.has(r.id); };
+  const ordered = [];
+  [2, 1, 0].forEach(function(p) {
+    const band = dRows.filter(function(r) { return (r.priority || 0) === p; }).sort(function(a, b) { return (a.queue || 0) - (b.queue || 0); });
+    let out = band;
+    if (band.some(isSel)) {
+      if (dir === 'top') out = band.filter(isSel).concat(band.filter(function(r) { return !isSel(r); }));
+      else if (dir === 'bottom') out = band.filter(function(r) { return !isSel(r); }).concat(band.filter(isSel));
+      else if (dir === 'up') {
+        for (let i = 1; i < out.length; i++) {
+          if (isSel(out[i]) && !isSel(out[i - 1])) { const t = out[i]; out[i] = out[i - 1]; out[i - 1] = t; }
+        }
+      } else if (dir === 'down') {
+        for (let i = out.length - 2; i >= 0; i--) {
+          if (isSel(out[i]) && !isSel(out[i + 1])) { const t = out[i]; out[i] = out[i + 1]; out[i + 1] = t; }
+        }
+      }
+    }
+    out.forEach(function(r) { ordered.push(r); });
+  });
+  const cur = [];
+  [2, 1, 0].forEach(function(p) {
+    dRows.filter(function(r) { return (r.priority || 0) === p; }).sort(function(a, b) { return (a.queue || 0) - (b.queue || 0); }).forEach(function(r) { cur.push(r.id); });
+  });
+  if (ordered.map(function(r) { return r.id; }).join('|') === cur.join('|')) {
+    dToast((dir === 'top' || dir === 'up') ? 'Already at the top of the Direct downloads' : 'Already at the bottom of the Direct downloads');
+    return;
+  }
+  const rows = ordered.map(function(r) {
+    return (r.isGroup ? r.members : [r]).slice().sort(function(a, b) { return (a.queue || 0) - (b.queue || 0); }).map(function(m) { return m.id; });
+  });
+  try { await dApi('reorder', { rows: rows }); } catch (e) {}
+  directRefresh();
+}
+
+// Torrents and direct downloads are both ticked: one message with every magnet link and every download link.
+async function shareAllSelectedLinks() {
+  const links = [];
+  let skipped = 0;
+  const indexes = Array.from(selectedTorrents).sort(function(a, b) { return a - b; });
+  for (const index of indexes) {
+    try {
+      const res = await api('/api/torrent_info?index=' + index);
+      const data = await res.json();
+      if (data.ok && data.magnet && String(data.magnet).indexOf('magnet:') === 0) links.push(data.magnet);
+      else skipped++;
+    } catch (e) { skipped++; }
+  }
+  dSelectedRows().forEach(function(r) {
+    const u = r.isGroup ? r.members[0].url : r.url;
+    if (u) links.push(u);
+  });
+  const list = links.filter(function(u, i) { return links.indexOf(u) === i; });
+  if (list.length === 0) { alert('No links ready yet'); return; }
+  const text = list.join('\n');
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Links', text: text }); } catch (e) {}
+  } else {
+    const ok = await copyText(text);
+    if (ok) alert('Sharing is not available in this browser - ' + list.length + ' link(s) copied instead');
+    else window.prompt('Copy this manually:', text);
+  }
+  if (skipped > 0) alert(list.length + ' shared, ' + skipped + ' not ready');
+}
+
+async function shareSelectedDirectLinks() {
+  const rows = dSelectedRows();
+  if (rows.length === 0) { alert('No direct downloads selected'); return; }
+  const urls = [];
+  rows.forEach(function(r) {
+    const u = r.isGroup ? r.members[0].url : r.url;
+    if (u && urls.indexOf(u) === -1) urls.push(u);
+  });
+  const text = urls.join('\n');
+  if (navigator.share) {
+    try { await navigator.share({ title: 'Download links', text: text }); } catch (e) {}
+  } else {
+    const ok = await copyText(text);
+    if (ok) alert('Sharing is not available in this browser - ' + urls.length + ' link(s) copied instead');
+    else alert(text);
+  }
+}
+
+// ---------------- the connection chooser (Confirm selection) ----------------
+function dLimitText(kb) {
+  kb = Number(kb) || 0;
+  if (kb <= 0) return 'No limit';
+  if (kb >= 1024 && kb % 1024 === 0) return (kb / 1024) + ' MB/s';
+  return kb + ' KB/s';
+}
+
+function dSpeedChooser(host, kb, prefix, onConfirm) {
+  const name = 'dRadio' + (++dRadioSeq);
+  kb = Number(kb) || 0;
+  let mb = kb >= 1024 && kb % 1024 === 0;
+  host.innerHTML =
+    '<div class="row" style="margin-bottom:6px;flex-wrap:wrap;">' +
+      '<label class="meta" style="margin:0;"><input type="radio" name="' + name + '" value="n"> No limit (follow the global limit)</label>' +
+    '</div>' +
+    '<div class="row" style="margin-bottom:6px;">' +
+      '<label class="meta" style="margin:0;"><input type="radio" name="' + name + '" value="l"> Limit to</label>' +
+      '<input type="number" min="0" step="any" class="dSpdNum" style="max-width:120px;min-width:90px;flex:0 0 auto;">' +
+      '<button class="dSpdUnit" style="flex:0 0 auto;"></button>' +
+    '</div>' +
+    '<div class="meta" style="font-size:11px;">Works at once, also while it downloads. The global limit in Direct Download Settings still applies on top; the slower one wins.</div>' +
+    '<div class="meta dSpdSaved" style="color:#FFC107;font-weight:bold;"></div>' +
+    '<div class="actions"><button class="dSpdOk">' + iconSvg('check') + 'Confirm selection</button></div>';
+  const radios = host.querySelectorAll('input[type=radio]');
+  const num = host.querySelector('.dSpdNum');
+  const unit = host.querySelector('.dSpdUnit');
+  const saved = host.querySelector('.dSpdSaved');
+  radios[0].checked = kb <= 0;
+  radios[1].checked = kb > 0;
+  num.value = kb <= 0 ? '500' : String(mb ? kb / 1024 : kb);
+  unit.textContent = mb ? 'MB/s' : 'KB/s';
+  function refresh() {
+    const on = radios[1].checked;
+    num.disabled = !on; unit.disabled = !on;
+    num.style.opacity = on ? '' : '0.4'; unit.style.opacity = on ? '' : '0.4';
+  }
+  radios[0].addEventListener('change', refresh);
+  radios[1].addEventListener('change', refresh);
+  unit.addEventListener('click', function() { mb = !mb; unit.textContent = mb ? 'MB/s' : 'KB/s'; });
+  refresh();
+  saved.textContent = prefix + dLimitText(kb);
+  host.querySelector('.dSpdOk').addEventListener('click', async function() {
+    let k = 0;
+    if (radios[1].checked) {
+      const v = parseFloat(num.value);
+      if (!(v > 0)) { dToast('Enter a speed above 0'); return; }
+      k = Math.max(1, Math.round(mb ? v * 1024 : v));
+    }
+    if (!confirm('Save this choice?\n\n' + prefix + dLimitText(k))) return;
+    const ok = await onConfirm(k);
+    if (ok !== false) saved.textContent = prefix + dLimitText(k);
+  });
+}
+
+function dConnChooser(host, unlimited, custom, prefix, onConfirm) {
+  const name = 'dRadio' + (++dRadioSeq);
+  host.innerHTML =
+    '<div class="row" style="margin-bottom:6px;">' +
+      '<label class="meta" style="margin:0;"><input type="radio" name="' + name + '" value="u"> Unlimited</label>' +
+      '<label class="meta" style="margin:0 0 0 14px;"><input type="radio" name="' + name + '" value="c"> Custom</label>' +
+      '<input type="number" min="1" step="1" class="dConnNum" style="max-width:120px;min-width:90px;flex:0 0 auto;">' +
+    '</div>' +
+    '<div class="meta dConnHint"></div>' +
+    '<div class="meta dConnSaved" style="color:#FFC107;font-weight:bold;"></div>' +
+    '<div class="actions"><button class="dConnOk">' + iconSvg('check') + 'Confirm selection</button></div>';
+  const radios = host.querySelectorAll('input[type=radio]');
+  const num = host.querySelector('.dConnNum');
+  const hint = host.querySelector('.dConnHint');
+  const saved = host.querySelector('.dConnSaved');
+  let last = Math.max(1, Number(custom) || 8);
+  radios[0].checked = !!unlimited;
+  radios[1].checked = !unlimited;
+  num.value = String(last);
+  function isUnl() { return radios[0].checked; }
+  function refreshHint() {
+    num.disabled = isUnl();
+    num.style.opacity = isUnl() ? '0.4' : '';
+    hint.textContent = isUnl()
+      ? 'Unlimited: the app sets no limit. It opens as many connections as the server and the device allow.'
+      : 'Custom: exactly this many connections (any whole number from 1 up). If the server allows fewer, it tells you and your number stays.';
+  }
+  function markSaved(u, n) { saved.textContent = prefix + (u ? 'Unlimited' : 'Custom (' + n + ')'); }
+  radios[0].addEventListener('change', refreshHint);
+  radios[1].addEventListener('change', refreshHint);
+  refreshHint();
+  markSaved(!!unlimited, last);
+  if (!onConfirm) {
+    // No Confirm button (Add / Batch dialogs): the choice is used by the download itself.
+    host.querySelector('.dConnOk').parentElement.style.display = 'none';
+    saved.style.display = 'none';
+  }
+  host.querySelector('.dConnOk').addEventListener('click', async function() {
+    if (!onConfirm) return;
+    const u = isUnl();
+    let n = parseInt(num.value, 10);
+    if (!u && !(n >= 1)) { dToast('Enter a whole number of 1 or more'); return; }
+    if (u && !(n >= 1)) n = last;
+    if (!confirm('Save this choice?\n\n' + prefix + (u ? 'Unlimited' : 'Custom (' + n + ')'))) return;
+    if (!u) last = n;
+    const ok = await onConfirm(u, n);
+    if (ok !== false) markSaved(u, n);
+  });
+  return {
+    isUnlimited: isUnl,
+    value: function() {
+      const n = parseInt(num.value, 10);
+      return n >= 1 ? n : last;
+    }
+  };
+}
+
+// ---------------- Add Direct Link ----------------
+let dAddProbeTimer = null;
+let dAddProbeSeq = 0;
+let dAddPrio = 1;
+let dAddChooser = null;
+let dAddLinks = [];
+let dAddZipCapable = false;
+let dAddZip = null;
+
+function dValidUrl(u) { return /^https?:\/\//i.test(u); }
+
+// ---------------- choosing files inside a ZIP (Add panel) ----------------
+function dZipSizeText(e) { return 'to download ' + dSize(e.csize) + '  ·  unpacked ' + dSize(e.usize); }
+
+function dAddZipReset() {
+  dAddZipCapable = false;
+  dAddZip = null;
+  const row = document.getElementById('dAddZipRow');
+  const box = document.getElementById('dAddZipBox');
+  if (!row || !box) return;
+  row.style.display = 'none';
+  box.style.display = 'none';
+  box.innerHTML = '';
+  document.getElementById('dAddOptsBox').style.display = '';
+  setBtnLabel(document.getElementById('dAddZipBtn'), 'files', 'Choose files inside the ZIP');
+  setBtnLabel(document.getElementById('dAddGoBtn'), 'directlink', 'Download');
+  document.getElementById('dAddGoBtn').disabled = false;
+}
+
+function dAddZipClose() {
+  dAddZip = null;
+  const box = document.getElementById('dAddZipBox');
+  box.style.display = 'none';
+  box.innerHTML = '';
+  document.getElementById('dAddFileBox').style.display = '';
+  document.getElementById('dAddOptsBox').style.display = '';
+  setBtnLabel(document.getElementById('dAddZipBtn'), 'files', 'Choose files inside the ZIP');
+  setBtnLabel(document.getElementById('dAddGoBtn'), 'directlink', 'Download');
+  document.getElementById('dAddGoBtn').disabled = false;
+}
+
+function dAddZipCount() {
+  let n = 0, all = 0, bytes = 0;
+  document.querySelectorAll('#dAddZipList input').forEach(function(c) {
+    all++;
+    if (c.checked) { n++; bytes += Number(c.dataset.csize) || 0; }
+  });
+  const el = document.getElementById('dAddZipCount');
+  if (el) el.textContent = n + ' of ' + all + ' selected' + (bytes > 0 ? '  -  ' + dSize(bytes) + ' to download' : '');
+  const go = document.getElementById('dAddGoBtn');
+  if (go && dAddZip) go.disabled = (n === 0);
+}
+
+function dAddZipRender() {
+  const d = dAddZip;
+  const box = document.getElementById('dAddZipBox');
+  box.style.display = '';
+  box.innerHTML =
+    '<div class="meta" style="color:#4DD0E1;font-weight:bold;font-size:16px;">' + d.entries.length + ' files in this ZIP' +
+    (d.skipped > 0 ? ' (' + d.skipped + ' skipped: empty, protected by a password, or packed in a way that is not supported)' : '') + '</div>' +
+    '<div class="meta">Only the ticked files are downloaded, not the whole ZIP. Each one is unpacked into the save folder.</div>' +
+    '<div style="position:sticky;top:0;z-index:3;background:var(--bg);padding:8px 0;">' +
+      '<div class="actions" style="margin:0 0 6px 0;"><button class="secondary" id="dAddZipAll">' + iconSvg('selectall') + 'Select All</button>' +
+      '<button class="secondary" id="dAddZipNone">' + iconSvg('selectnone') + 'Select None</button></div>' +
+      '<div class="meta" id="dAddZipCount" style="color:var(--text);font-weight:bold;"></div>' +
+    '</div>' +
+    '<div id="dAddZipList"></div>';
+  const list = document.getElementById('dAddZipList');
+  d.entries.forEach(function(e) {
+    const lb = document.createElement('label');
+    lb.style.cssText = 'display:flex;align-items:flex-start;gap:10px;margin:6px 0;padding:8px 10px;border-radius:12px;background:var(--surface-alt);';
+    lb.innerHTML = '<input type="checkbox" data-off="' + e.local + '" data-csize="' + e.csize + '" checked style="margin-top:4px;">' +
+      '<span style="word-break:break-all;"><b>' + escapeHtml(e.path) + '</b><br><span class="meta">' + escapeHtml(dZipSizeText(e)) + '</span></span>';
+    list.appendChild(lb);
+  });
+  list.addEventListener('change', dAddZipCount);
+  document.getElementById('dAddZipAll').onclick = function() { list.querySelectorAll('input').forEach(function(c) { c.checked = true; }); dAddZipCount(); };
+  document.getElementById('dAddZipNone').onclick = function() { list.querySelectorAll('input').forEach(function(c) { c.checked = false; }); dAddZipCount(); };
+  document.getElementById('dAddFileBox').style.display = 'none';
+  document.getElementById('dAddOptsBox').style.display = 'none';
+  setBtnLabel(document.getElementById('dAddZipBtn'), 'files', 'Download the whole ZIP instead');
+  setBtnLabel(document.getElementById('dAddGoBtn'), 'directlink', 'Download selected files');
+  dAddZipCount();
+}
+
+async function dAddZipOpen() {
+  const u = document.getElementById('dAddUrl').value.trim();
+  const btn = document.getElementById('dAddZipBtn');
+  btn.disabled = true;
+  setBtnLabel(btn, 'files', 'Reading the ZIP index...');
+  let d;
+  try { d = await dApi('zip_list', { url: u }); } catch (e) { d = { ok: false, error: 'Could not read the ZIP' }; }
+  btn.disabled = false;
+  if (u !== document.getElementById('dAddUrl').value.trim()) return;
+  if (!d.ok) {
+    setBtnLabel(btn, 'files', 'Choose files inside the ZIP');
+    dToast(d.error || 'Could not read the ZIP');
+    return;
+  }
+  if (!d.entries || d.entries.length === 0) {
+    setBtnLabel(btn, 'files', 'Choose files inside the ZIP');
+    dToast('No files that can be downloaded separately were found in this ZIP');
+    return;
+  }
+  dAddZip = d;
+  dAddZipRender();
+}
+
+function dPrioButtons(host, current, onPick) {
+  host.innerHTML = '';
+  [[2, 'High', 'moveup'], [1, 'Normal', 'priority'], [0, 'Low', 'movedown']].forEach(function(p) {
+    const b = document.createElement('button');
+    b.className = (p[0] === current) ? '' : 'secondary';
+    b.innerHTML = iconSvg(p[2]) + p[1];
+    b.addEventListener('click', function() {
+      onPick(p[0]);
+      dPrioButtons(host, p[0], onPick);
+    });
+    host.appendChild(b);
+  });
+}
+
+function openDirectAdd(url) {
+  closeAllFeaturePanels();
+  document.getElementById('directAddPanel').style.display = 'block';
+  document.getElementById('dAddUrl').value = url || '';
+  document.getElementById('dAddName').value = '';
+  document.getElementById('dAddSize').textContent = '-';
+  document.getElementById('dAddStatus').textContent = '';
+  document.getElementById('dAddPageBox').style.display = 'none';
+  document.getElementById('dAddFileBox').style.display = '';
+  document.getElementById('dAddFolder').value = directDefaultFolder || '';
+  dAddPrio = 1;
+  dAddLinks = [];
+  dAddZipReset();
+  dAddStreamState(true);
+  document.getElementById('dAddStream').checked = false;
+  dPrioButtons(document.getElementById('dAddPrio'), 1, function(v) { dAddPrio = v; });
+  dAddChooser = dConnChooser(document.getElementById('dAddConn'), directSettings.unlimited, directSettings.customConnections, '', null);
+  if (url) dAddProbeSoon();
+}
+
+let dBatchChooser = null;
+let dBatchSeq = 0;
+let dBatchTimer = null;
+let dBatchCount = 0;
+
+function openDirectBatch() {
+  closeAllFeaturePanels();
+  document.getElementById('directBatchPanel').style.display = 'block';
+  document.getElementById('dBatchText').value = '';
+  document.getElementById('dBatchFolder').value = directDefaultFolder || '';
+  document.getElementById('dBatchStart').checked = true;
+  dBatchRefresh();
+  dBatchChooser = dConnChooser(document.getElementById('dBatchConn'), directSettings.unlimited, directSettings.customConnections, '', null);
+}
+
+function closeDirectBatch() {
+  document.getElementById('directBatchPanel').style.display = 'none';
+  dBatchSeq++;
+  if (dBatchTimer) { clearTimeout(dBatchTimer); dBatchTimer = null; }
+}
+
+function dBatchSoon() {
+  if (dBatchTimer) clearTimeout(dBatchTimer);
+  dBatchTimer = setTimeout(dBatchRefresh, 300);
+}
+
+async function dBatchRefresh() {
+  const seq = ++dBatchSeq;
+  const text = document.getElementById('dBatchText').value;
+  const found = document.getElementById('dBatchFound');
+  const names = document.getElementById('dBatchNames');
+  const notes = document.getElementById('dBatchNotes');
+  const go = document.getElementById('dBatchGo');
+  if (!text.trim()) {
+    found.textContent = ''; names.textContent = ''; notes.textContent = '';
+    dBatchCount = 0; setBtnLabel(go, 'directlink', 'Add 0 downloads'); dSetEnabled('dBatchGo', false);
+    return;
+  }
+  const d = await dApi('batch_preview', { text: text });
+  if (seq !== dBatchSeq || !d.ok) return;
+  dBatchCount = d.count;
+  found.style.color = d.count > 0 ? '#66BB6A' : '#FF5252';
+  found.textContent = d.count > 0 ? 'Found ' + d.count + (d.count === 1 ? ' link' : ' links') : 'No new links found';
+  let t = d.names.map(function(n) { return '\u2022  ' + n; }).join('\n');
+  if (d.count > 6) t += '\n\u2026 ' + (d.count - 6) + ' more';
+  names.textContent = t;
+  const ns = [];
+  if (d.invalid > 0) ns.push(d.invalid + ' not a link (http:// or https://), skipped');
+  if (d.duplicates > 0) ns.push(d.duplicates + ' already in the list or repeated, skipped');
+  if (d.tooMany) ns.push('Only the first 2000 links are used');
+  notes.textContent = ns.join('\n');
+  setBtnLabel(go, 'directlink', 'Add ' + d.count + (d.count === 1 ? ' download' : ' downloads'));
+  dSetEnabled('dBatchGo', d.count > 0);
+}
+
+function dAddStreamState(possible) {
+  const cb = document.getElementById('dAddStream');
+  cb.disabled = !possible;
+  if (!possible) cb.checked = false;
+  document.getElementById('dAddStreamHelp').textContent = possible ? D_STREAM_HELP : D_STREAM_NO_RANGES;
+}
+
+function closeDirectAdd() {
+  document.getElementById('directAddPanel').style.display = 'none';
+  dAddProbeSeq++;
+  if (dAddProbeTimer) { clearTimeout(dAddProbeTimer); dAddProbeTimer = null; }
+}
+
+function dAddProbeSoon() {
+  dAddProbeSeq++;
+  if (dAddProbeTimer) clearTimeout(dAddProbeTimer);
+  const st = document.getElementById('dAddStatus');
+  const u = document.getElementById('dAddUrl').value.trim();
+  document.getElementById('dAddSize').textContent = '-';
+  document.getElementById('dAddPageBox').style.display = 'none';
+  document.getElementById('dAddFileBox').style.display = '';
+  dAddLinks = [];
+  dAddZipReset();
+  dAddStreamState(true);
+  if (!u) { st.textContent = ''; return; }
+  if (!dValidUrl(u)) { st.style.color = '#FF8A80'; st.textContent = 'Only http:// and https:// links are supported'; return; }
+  st.style.color = '';
+  st.textContent = 'Checking link...';
+  dAddProbeTimer = setTimeout(dAddProbeNow, 700);
+}
+
+async function dAddProbeNow() {
+  const seq = dAddProbeSeq;
+  const u = document.getElementById('dAddUrl').value.trim();
+  const st = document.getElementById('dAddStatus');
+  let d;
+  try { d = await dApi('probe', { url: u }); } catch (e) { d = { ok: false, error: 'Could not check the link' }; }
+  if (seq !== dAddProbeSeq) return;
+  if (!d.ok) { st.style.color = '#FF8A80'; st.textContent = d.error || 'Could not check the link'; return; }
+  st.style.color = '';
+  if (d.isPage) {
+    dAddLinks = d.links || [];
+    document.getElementById('dAddFileBox').style.display = 'none';
+    const box = document.getElementById('dAddPageBox');
+    box.style.display = '';
+    if (dAddLinks.length === 0) {
+      st.textContent = 'This is a web page and no downloadable file links were found on it.';
+      box.innerHTML = '';
+      return;
+    }
+    st.textContent = 'This is a web page. Choose the files to download (' + dAddLinks.length + ' found).';
+    box.innerHTML = '<div class="actions" style="margin-bottom:8px;"><button class="secondary" id="dAddAll">' + iconSvg('selectall') + 'Select All</button>' +
+      '<button class="secondary" id="dAddNone">' + iconSvg('selectnone') + 'Select None</button></div>' +
+      '<div id="dAddLinkList" style="max-height:40vh;overflow:auto;"></div>';
+    const list = document.getElementById('dAddLinkList');
+    dAddLinks.forEach(function(l, i) {
+      const lb = document.createElement('label');
+      lb.className = 'meta';
+      lb.style.cssText = 'display:block;margin:6px 0;word-break:break-all;';
+      lb.innerHTML = '<input type="checkbox" data-i="' + i + '" checked> ' + escapeHtml(l.name);
+      list.appendChild(lb);
+    });
+    document.getElementById('dAddAll').onclick = function() { list.querySelectorAll('input').forEach(function(c) { c.checked = true; }); };
+    document.getElementById('dAddNone').onclick = function() { list.querySelectorAll('input').forEach(function(c) { c.checked = false; }); };
+  } else {
+    dAddStreamState(!!d.acceptRanges && d.size > 0);
+    if (d.zipCapable) {
+      dAddZipCapable = true;
+      document.getElementById('dAddZipRow').style.display = '';
+      setBtnLabel(document.getElementById('dAddZipBtn'), 'files', 'Choose files inside the ZIP');
+    }
+    st.textContent = d.acceptRanges ? 'Link OK. The server supports multiple connections.' : 'Link OK. This server does not support range requests, so 1 connection will be used.';
+    document.getElementById('dAddSize').textContent = d.size > 0 ? dSize(d.size) : 'Unknown';
+    const nm = document.getElementById('dAddName');
+    if (!nm.dataset.edited) nm.value = d.name;
+  }
+}
+
+async function dAddGo() {
+  const u = document.getElementById('dAddUrl').value.trim();
+  if (!dValidUrl(u)) { dToast('Enter a valid http:// or https:// link'); return; }
+  if (dAddZip) {
+    const offs = [];
+    document.querySelectorAll('#dAddZipList input').forEach(function(c) { if (c.checked) offs.push(Number(c.dataset.off)); });
+    if (offs.length === 0) { dToast('Choose at least one file'); return; }
+    const zunl = dAddChooser.isUnlimited();
+    const zcust = dAddChooser.value();
+    const zbtn = document.getElementById('dAddGoBtn');
+    zbtn.disabled = true;
+    try {
+      const zd = await dApi('zip_add', { url: u, offsets: offs, folder: document.getElementById('dAddFolder').value.trim(), unlimited: zunl, custom: zcust });
+      if (!zd.ok) { dToast(zd.error || 'Could not add the download'); return; }
+      try { await dApi('settings', { unlimited: zunl, customConnections: zcust }); } catch (e) {}
+      closeDirectAdd();
+      document.getElementById('directUrlInput').value = '';
+      dToast(zd.added > 1 ? zd.added + ' downloads added' : 'Download added');
+      directRefresh();
+    } catch (e) {
+      dToast('Could not add the download');
+    } finally {
+      zbtn.disabled = false;
+    }
+    return;
+  }
+  const items = [];
+  if (document.getElementById('dAddPageBox').style.display !== 'none' && dAddLinks.length > 0) {
+    document.querySelectorAll('#dAddLinkList input').forEach(function(c) {
+      if (c.checked) items.push({ url: dAddLinks[Number(c.dataset.i)].url, name: dAddLinks[Number(c.dataset.i)].name });
+    });
+    if (items.length === 0) { dToast('Choose at least one file'); return; }
+  } else {
+    items.push({ url: u, name: document.getElementById('dAddName').value.trim() });
+  }
+  const unl = dAddChooser.isUnlimited();
+  const cust = dAddChooser.value();
+  const body = { items: items, folder: document.getElementById('dAddFolder').value.trim(), unlimited: unl, custom: cust, priority: dAddPrio, stream: document.getElementById('dAddStream').checked };
+  const btn = document.getElementById('dAddGoBtn');
+  btn.disabled = true;
+  try {
+    const d = await dApi('add', body);
+    if (!d.ok) { dToast(d.error || 'Could not add the download'); return; }
+    // The choice made here is remembered for the next download too.
+    try { await dApi('settings', { unlimited: unl, customConnections: cust }); } catch (e) {}
+    closeDirectAdd();
+    document.getElementById('directUrlInput').value = '';
+    dToast(d.added > 1 ? d.added + ' downloads added' : 'Download added');
+    directRefresh();
+  } catch (e) {
+    dToast('Could not add the download');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+document.getElementById('dAddUrl').addEventListener('input', dAddProbeSoon);
+document.getElementById('dAddName').addEventListener('input', function() { this.dataset.edited = '1'; });
+document.getElementById('dAddGoBtn').addEventListener('click', dAddGo);
+document.getElementById('dAddManyBtn').addEventListener('click', openDirectBatch);
+document.getElementById('dBatchText').addEventListener('input', dBatchSoon);
+document.getElementById('dBatchGo').addEventListener('click', async function() {
+  if (dBatchCount <= 0) return;
+  const unl = dBatchChooser ? dBatchChooser.isUnlimited() : directSettings.unlimited;
+  const cust = dBatchChooser ? dBatchChooser.value() : directSettings.customConnections;
+  const d = await dApi('batch_add', { text: document.getElementById('dBatchText').value, folder: document.getElementById('dBatchFolder').value.trim(),
+    unlimited: unl, custom: cust, start: document.getElementById('dBatchStart').checked });
+  if (d.ok) { dToast(d.added + (d.added === 1 ? ' download added' : ' downloads added')); closeDirectBatch(); directRefresh(); }
+  else dToast(d.error || 'Could not add');
+});
+(function() {
+  function pickBatchFolder() {
+    const f = document.getElementById('dBatchFolder');
+    openFolderPicker(f.value || directDefaultFolder, function(path) { f.value = path; });
+  }
+  document.getElementById('dBatchFolder').addEventListener('click', pickBatchFolder);
+  document.getElementById('dBatchFolderBtn').addEventListener('click', pickBatchFolder);
+})();
+document.getElementById('dAddZipBtn').addEventListener('click', function() { if (dAddZip) dAddZipClose(); else dAddZipOpen(); });
+(function() {
+  function pickFolder() {
+    const f = document.getElementById('dAddFolder');
+    openFolderPicker(f.value || directDefaultFolder, function(path) { f.value = path; });
+  }
+  document.getElementById('dAddFolder').addEventListener('click', pickFolder);
+  document.getElementById('dAddFolderBtn').addEventListener('click', pickFolder);
+})();
+
+// ---------------- the box on the main page ----------------
+(function() {
+  const msg = document.getElementById('directMsg');
+  let t = null;
+  function say(text) {
+    msg.textContent = text;
+    if (t) clearTimeout(t);
+    t = setTimeout(function() { msg.textContent = ''; }, 4000);
+  }
+  document.getElementById('directAddBtn').addEventListener('click', function() {
+    const u = document.getElementById('directUrlInput').value.trim();
+    if (u && !dValidUrl(u)) { say('Only http:// and https:// links are supported'); return; }
+    openDirectAdd(u);
+  });
+  document.getElementById('directPasteBtn').addEventListener('click', async function() {
+    const input = document.getElementById('directUrlInput');
+    if (!navigator.clipboard || !navigator.clipboard.readText) {
+      input.focus();
+      say('Long-press the box and tap Paste');
+      return;
+    }
+    try {
+      const text = ((await navigator.clipboard.readText()) || '');
+      const m = text.match(/https?:\/\/[^\s"'<>]+/i);
+      if (!m) { say(text.trim() ? 'There is no http(s) link on the clipboard' : 'The clipboard is empty'); return; }
+      input.value = m[0];
+      say('Pasted');
+    } catch (e) {
+      input.focus();
+      say('Long-press the box and tap Paste');
+    }
+  });
+  document.getElementById('directSettingsBtn').addEventListener('click', openDirectSettings);
+  (function() {
+    const box = document.getElementById('directUrlInput');
+    const x = document.getElementById('directUrlClearBtn');
+    if (!box || !x) return;
+    const sync = function() { x.style.display = box.value ? '' : 'none'; };
+    box.addEventListener('input', sync);
+    x.addEventListener('click', function() {
+      box.value = '';
+      box.dispatchEvent(new Event('input', { bubbles: true }));
+      sync();
+      box.focus();
+    });
+    setInterval(sync, 300);
+    sync();
+  })();
+  const ico = function(id, name, label) { const b = document.getElementById(id); if (b) setBtnLabel(b, name, label); };
+  ico('directAddBtn', 'directlink', 'Add Direct Link');
+  ico('directPasteBtn', 'copy', 'Paste from Clipboard');
+  ico('directSettingsBtn', 'checklist', 'Direct Download Settings');
+  ico('dAddFolderBtn', 'folder', 'Choose');
+  ico('dBatchFolderBtn', 'folder', 'Choose');
+  ico('dAddManyBtn', 'files', 'Add many links');
+  ico('dSetFolderBtn', 'folder', 'Choose');
+  ico('dSetFolderClear', 'resetgreen', "Use the app's normal folder");
+  ico('dAddGoBtn', 'directlink', 'Download');
+  ico('dSetSaveBtn', 'save', 'Save settings');
+})();
+
+// ---------------- Direct Download Settings ----------------
+let dSetChooser = null;
+async function openDirectSettings() {
+  closeAllFeaturePanels();
+  document.getElementById('directSettingsPanel').style.display = 'block';
+  document.getElementById('dSetMsg').textContent = '';
+  try {
+    const d = await dApi('settings');
+    if (d.ok) { directSettings = d.settings; directDefaultFolder = d.defaultFolder || directDefaultFolder; }
+  } catch (e) {}
+  const s = directSettings;
+  dSetChooser = dConnChooser(document.getElementById('dSetConn'), s.unlimited, s.customConnections, 'Saved: ', async function(u, n) {
+    const d = await dApi('settings', { unlimited: u, customConnections: n });
+    if (d.ok) { directSettings = d.settings; dToast('Saved'); return true; }
+    dToast(d.error || 'Could not save');
+    return false;
+  });
+  document.getElementById('dSetMaxSim').value = s.maxSimultaneous;
+  document.getElementById('dSetSpeed').value = s.speedLimitKBps;
+  document.getElementById('dSetAutoRetry').checked = !!s.autoRetry;
+  document.getElementById('dSetMaxRetries').value = s.maxRetries;
+  document.getElementById('dSetAutoResume').checked = !!s.autoResume;
+  document.getElementById('dSetNet').value = s.networkMode || 'follow';
+  document.getElementById('dSetCs').value = s.csDefault || '';
+  document.getElementById('dSetNStarted').checked = s.nStarted !== false;
+  document.getElementById('dSetNDone').checked = s.nDone !== false;
+  document.getElementById('dSetNFailed').checked = s.nFailed !== false;
+  document.getElementById('dSetNSound').checked = s.nSound !== false;
+  document.getElementById('dSetNSilent').checked = !!s.nSilent;
+  document.getElementById('dSetFinNotify').checked = s.finNotify !== false;
+  document.getElementById('dSetFinOpen').checked = !!s.finOpen;
+  document.getElementById('dSetFinUnzip').checked = !!s.finUnzip;
+  document.getElementById('dSetFinDel').checked = !!s.finDelZip;
+  document.getElementById('dSetFolder').value = s.defaultFolder || '';
+  document.getElementById('dSetFolder').placeholder = directDefaultFolder || '';
+}
+function closeDirectSettings() { document.getElementById('directSettingsPanel').style.display = 'none'; }
+
+(function() {
+  function pick() {
+    const f = document.getElementById('dSetFolder');
+    openFolderPicker(f.value || directDefaultFolder, function(path) { f.value = path; });
+  }
+  document.getElementById('dSetFolder').addEventListener('click', pick);
+  document.getElementById('dSetFolderBtn').addEventListener('click', pick);
+  document.getElementById('dSetFolderClear').addEventListener('click', function() { document.getElementById('dSetFolder').value = ''; });
+  document.getElementById('dSetSaveBtn').addEventListener('click', async function() {
+    const body = {
+      unlimited: dSetChooser ? dSetChooser.isUnlimited() : directSettings.unlimited,
+      customConnections: dSetChooser ? dSetChooser.value() : directSettings.customConnections,
+      maxSimultaneous: parseInt(document.getElementById('dSetMaxSim').value, 10) || 1,
+      speedLimitKBps: parseInt(document.getElementById('dSetSpeed').value, 10) || 0,
+      autoRetry: document.getElementById('dSetAutoRetry').checked,
+      maxRetries: parseInt(document.getElementById('dSetMaxRetries').value, 10) || 1,
+      autoResume: document.getElementById('dSetAutoResume').checked,
+      networkMode: document.getElementById('dSetNet').value,
+      csDefault: document.getElementById('dSetCs').value,
+      nStarted: document.getElementById('dSetNStarted').checked,
+      nDone: document.getElementById('dSetNDone').checked,
+      nFailed: document.getElementById('dSetNFailed').checked,
+      nSound: document.getElementById('dSetNSound').checked,
+      nSilent: document.getElementById('dSetNSilent').checked,
+      finNotify: document.getElementById('dSetFinNotify').checked,
+      finOpen: document.getElementById('dSetFinOpen').checked,
+      finUnzip: document.getElementById('dSetFinUnzip').checked,
+      finDelZip: document.getElementById('dSetFinUnzip').checked && document.getElementById('dSetFinDel').checked,
+      defaultFolder: document.getElementById('dSetFolder').value.trim()
+    };
+    const d = await dApi('settings', body);
+    const msg = document.getElementById('dSetMsg');
+    if (d.ok) { directSettings = d.settings; msg.textContent = 'Settings saved'; directRefresh(); }
+    else msg.textContent = d.error || 'Could not save';
+  });
+})();
+
+// ---------------- Details (nine tabs) ----------------
+const D_LABEL_COLORS = ['#FFCA28', '#64B5F6', '#81C784', '#CE93D8', '#4DD0E1', '#F48FB1', '#D4E157', '#9FA8DA'];
+let dRowIdx = 0;
+
+function dValueColor(v) {
+  const t = String(v).trim().toLowerCase();
+  if (t.indexOf('failed') === 0 || t.indexOf('cancelled') === 0 || t.indexOf('critical') === 0 || t === 'no' || t.indexOf('no ') === 0) return '#FF8A80';
+  if (t.indexOf('completed') === 0 || t.indexOf('healthy') === 0 || t.indexOf('yes') === 0 || t.indexOf('https') === 0 || t.indexOf('206') === 0) return '#81C784';
+  if (t.indexOf('paused') === 0 || t.indexOf('queued') === 0 || t.indexOf('weak') === 0 || t.indexOf('http (') === 0) return '#FFCA28';
+  if (t.indexOf('downloading') === 0 || t.indexOf('checking') === 0) return '#64B5F6';
+  if (t.indexOf('http://') === 0 || t.indexOf('https://') === 0) return '#82B1FF';
+  return '';
+}
+
+// The picture in front of a line of a details tab, by the line's name ('' when there is none).
+function dIconFor(label) {
+  let t = String(label).trim();
+  while (t.endsWith(':')) t = t.slice(0, -1);
+  t = t.toLowerCase();
+  const sw = function(p) { return t.indexOf(p) === 0; };
+  if (sw('link')) return 'directlink';
+  if (sw('save to') || sw('folder')) return 'folder';
+  if (sw('file')) return 'files';
+  if (sw('server limit')) return 'flag';
+  if (sw('server') || t === 'host' || sw('ip address')) return 'network';
+  if (sw('protocol')) return 'encryption';
+  if (sw('http answer')) return 'check';
+  if (sw('redirects')) return 'move';
+  if (sw('dropped')) return 'warning';
+  if (sw('accepts') || t.indexOf('connections') >= 0) return 'connection';
+  if (sw('size') || sw('total size')) return 'storage';
+  if (t.indexOf('speed') >= 0) return 'speed';
+  if (sw('added') || sw('finished') || sw('last modified') || sw('eta') || sw('time active') || sw('elapsed')) return 'clock';
+  if (sw('priority')) return 'priority';
+  if (sw('status')) return 'general';
+  if (sw('downloaded')) return 'download';
+  if (sw('progress') || sw('health') || sw('score')) return 'statistics';
+  if (sw('retries')) return 'refresh';
+  if (sw('resumes')) return 'play';
+  if (sw('parts')) return 'pieces';
+  if (sw('etag') || sw('checksum')) return 'hash';
+  if (sw('availability')) return 'swarm';
+  return '';
+}
+function dLineIcon(label) {
+  const n = dIconFor(label);
+  if (!n) return '';
+  return iconSvg(n).replace('class="ico"', 'class="ico" style="width:17px;height:17px;margin:0 7px 0 0;vertical-align:-3px;"');
+}
+
+function dRow(label, value) {
+  const c = D_LABEL_COLORS[dRowIdx % D_LABEL_COLORS.length];
+  dRowIdx++;
+  const vc = dValueColor(value);
+  return '<div class="meta" style="margin-top:8px;color:' + c + ';font-weight:bold;">' + dLineIcon(label) + escapeHtml(label) + '</div><div style="word-break:break-all;user-select:text;' + (vc ? 'color:' + vc + ';' : '') + '">' + escapeHtml(value) + '</div>';
+}
+
+let dPendingTab = 0;
+function openDirectDetails(id, tab) {
+  closeAllFeaturePanels();
+  directDetailsId = id;
+  directTab = 0;
+  dPendingTab = tab || 0;
+  dDetBuilt = false;
+  dDetItem = null;
+  document.getElementById('dDetHead').innerHTML = '';
+  document.getElementById('dDetBody').innerHTML = '';
+  document.getElementById('dDetTabs').innerHTML = '';
+  document.getElementById('directDetailsPanel').style.display = 'block';
+  directDetailsTick();
+}
+
+function closeDirectDetails() {
+  directDetailsId = null;
+  directDetailsGroup = '';
+  dDetBuilt = false;
+  document.getElementById('directDetailsPanel').style.display = 'none';
+}
+
+function closeDirectPanels() {
+  closeDirectAdd();
+  closeDirectBatch();
+  closeDirectSettings();
+  closeDirectDetails();
+  closeDirectPlay();
+}
+
+function closeDirectPlay() {
+  const host = document.getElementById('dPlayHost');
+  if (host) host.innerHTML = '';
+  const p = document.getElementById('directPlayPanel');
+  if (p) p.style.display = 'none';
+}
+
+async function directPlay(id) {
+  const it = directItems.find(function(x) { return x.id === id; }) || dDetItem;
+  if (!it) return;
+  let d;
+  try { d = await dApi('action', { id: id, action: 'stream_open' }); } catch (e) { d = { ok: false, error: 'Could not start streaming' }; }
+  if (!d.ok) { dToast(d.error || 'Could not start streaming'); return; }
+  closeAllFeaturePanels();
+  const url = '/api/direct/stream?id=' + encodeURIComponent(id);
+  const audio = /[.](mp3|m4a|aac|flac|ogg|oga|opus|wav)$/i.test(it.name);
+  document.getElementById('dPlayName').textContent = it.name;
+  document.getElementById('dPlayHost').innerHTML = audio
+    ? '<audio controls autoplay style="width:100%;" src="' + url + '"></audio>'
+    : '<video controls autoplay playsinline style="width:100%;max-height:70vh;background:#000;" src="' + url + '"></video>';
+  document.getElementById('dPlayNote').textContent =
+    'It plays while the file downloads in order. Your browser plays MP4, WebM and common audio; for MKV and other formats use Copy stream link in VLC (Open Network Stream).';
+  document.getElementById('dPlayCopy').onclick = async function() {
+    const link = location.origin + url;
+    try { await navigator.clipboard.writeText(link); dToast('Stream link copied'); }
+    catch (e) { window.prompt('Copy the stream link:', link); }
+  };
+  document.getElementById('directPlayPanel').style.display = 'block';
+}
+
+let dStreamBusy = false;
+
+function dBuildDetails(it) {
+  dDetBuilt = true;
+  document.getElementById('dDetHead').innerHTML =
+    '<div class="name" id="dhName" style="font-size:20px;word-break:break-all;"></div>' +
+    '<div class="meta" id="dhStatus"></div>' +
+    '<div class="bar"><div class="fill" id="dhFill"></div><span class="barText" id="dhPct"></span></div>' +
+    '<div class="meta" id="dhSize" style="color:var(--text);font-weight:bold;"></div>' +
+    '<div class="meta" id="dhSpeed" style="color:var(--text);font-weight:bold;"></div>' +
+    '<div class="meta" id="dhConn" style="color:var(--text);font-weight:bold;"></div>' +
+    '<div class="meta" id="dhReady" style="color:var(--text);font-weight:bold;"></div>' +
+    '<div class="meta" id="dhNote" style="color:#FFC107;"></div>';
+  const tabs = document.getElementById('dDetTabs');
+  tabs.innerHTML = '';
+  D_TABS.forEach(function(t, i) {
+    const b = document.createElement('button');
+    b.dataset.tab = String(i);
+    b.style.cssText = 'border-radius:16px;padding:9px 4px;white-space:nowrap;font-size:13px;min-width:0;display:flex;align-items:center;justify-content:center;gap:4px;';
+    b.innerHTML = iconSvg(t[1]) + t[0];
+    b.addEventListener('click', function() { dSelectTab(i); });
+    tabs.appendChild(b);
+  });
+  const body = document.getElementById('dDetBody');
+  body.innerHTML = '';
+  for (let i = 0; i < D_TABS.length; i++) {
+    const p = document.createElement('div');
+    p.id = 'dPane' + i;
+    p.style.display = 'none';
+    body.appendChild(p);
+  }
+  // General (built once, updated in place so typing is never interrupted)
+  document.getElementById('dPane0').innerHTML =
+'<div id="dgInfo"></div>' +
+    '<div class="actions" style="margin-top:12px;">' +
+      '<button id="dgPlay" style="background:#2E7D32;border-color:#66BB6A;color:#fff;">' + iconSvg('stream') + 'Stream</button>' +
+    '</div>' +
+    '<div class="actions" style="margin-top:14px;">' +
+      '<button id="dgPause">' + iconSvg('pause') + 'Pause</button>' +
+      '<button id="dgResume">' + iconSvg('play') + 'Resume</button>' +
+      '<button class="secondary" id="dgRetry">' + iconSvg('refresh') + 'Retry</button>' +
+      '<button class="secondary" id="dgCancel">' + iconSvg('selectnone') + 'Cancel</button>' +
+    '</div>' +
+    '<div class="actions" id="dgRefreshRow" style="display:none;">' +
+      '<button class="secondary" id="dgRefresh">' + iconSvg('directlink') + 'Refresh link</button>' +
+    '</div>' +
+    '<div id="dgRefreshBox" style="display:none;margin-top:8px;">' +
+      '<div class="meta">Paste the new link for the same file. The download carries on from where it stopped. If it is a different file, nothing is changed.</div>' +
+      '<div class="row"><input type="text" id="dgRefreshUrl" placeholder="https://..."></div>' +
+      '<div class="meta" id="dgRefreshMsg" style="font-weight:bold;"></div>' +
+      '<div class="actions"><button id="dgRefreshGo">' + iconSvg('check') + 'Use new link</button>' +
+      '<button class="secondary" id="dgRefreshCancel">' + iconSvg('selectnone') + 'Cancel</button></div>' +
+    '</div>' +
+    '<div class="actions">' +
+      '<button class="secondary" id="dgSave">' + iconSvg('savephone') + 'Save to this device</button>' +
+      '<button class="secondary" id="dgCopy">' + iconSvg('copy') + 'Copy link</button>' +
+      '<button class="secondary" id="dgCopyName">' + iconSvg('copy') + 'Copy name</button>' +
+    '</div>' +
+    '<details class="dSec" id="dgSecConn" open><summary><span>Connections and speed</span><span class="dSecSum" id="dgSumConn"></span></summary>' +
+    '<div class="meta" style="margin-top:14px;">Priority (higher priority downloads start first)</div>' +
+    '<div class="actions" id="dgPrio"></div>' +
+    '<div class="meta" style="margin-top:14px;">Connections for this download</div>' +
+    '<div id="dgConn"></div>' +
+    '<div class="meta" style="margin-top:14px;">Speed limit for this download</div>' +
+    '<div id="dgSpeed"></div>' +
+    '<label class="meta" style="display:block;margin:14px 0 4px;color:var(--text);font-weight:bold;"><input type="checkbox" id="dgStream"> ' + iconSvg('stream').replace('class="ico"', 'class="ico" style="width:20px;height:20px;margin:0 6px 0 2px;vertical-align:-4px;"') + 'Stream while downloading</label>' +
+    '<div class="meta" id="dgStreamHelp"></div>' +
+    '</details>' +
+    '<details class="dSec" id="dgSecCs"><summary><span>Checksum</span><span class="dSecSum" id="dgSumCs"></span></summary>' +
+    '<div id="dgCsWrap">' +
+      '<div class="row" style="margin-bottom:6px;">' +
+        '<label class="meta" style="margin:0;"><input type="radio" name="dgCsAlgo" value="MD5"> MD5</label>' +
+        '<label class="meta" style="margin:0 0 0 14px;"><input type="radio" name="dgCsAlgo" value="SHA-1"> SHA-1</label>' +
+        '<label class="meta" style="margin:0 0 0 14px;"><input type="radio" name="dgCsAlgo" value="SHA-256"> SHA-256</label>' +
+      '</div>' +
+      '<div class="meta" style="font-size:11px;">Expected value (paste it from the website)</div>' +
+      '<div class="row"><input type="text" id="dgCsExp" placeholder="Value to compare with" style="width:100%;box-sizing:border-box;"></div>' +
+      '<label class="meta" style="display:block;margin:8px 0;"><input type="checkbox" id="dgCsAuto"> Check it when the download finishes</label>' +
+      '<div class="actions"><button class="secondary" id="dgCsSave">' + iconSvg('save') + 'Save</button>' +
+      '<button id="dgCsRun">' + iconSvg('check') + 'Check now</button></div>' +
+      '<div class="meta" id="dgCsRes" style="font-weight:bold;white-space:pre-wrap;"></div>' +
+    '</div>' +
+    '</details>' +
+    '<details class="dSec" id="dgSecFin"><summary><span>When this download finishes</span><span class="dSecSum" id="dgSumFin"></span></summary>' +
+    '<div id="dgFinWrap">' +
+      '<label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dgFinNotify"> Show a notification</label>' +
+      '<label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dgFinOpen"> Open the file</label>' +
+      '<label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dgFinUnzip"> Unzip it here (ZIP files)</label>' +
+      '<label class="meta" style="display:block;margin:4px 0;"><input type="checkbox" id="dgFinDel"> Delete the .zip after unzipping</label>' +
+      '<div class="meta" id="dgFinHelp" style="font-size:11px;"></div>' +
+      '<div class="actions"><button id="dgFinOk">' + iconSvg('check') + 'Confirm selection</button></div>' +
+      '<div class="meta" id="dgFinRes" style="color:#FFC107;"></div>' +
+    '</div>' +
+    '</details>' +
+    '<details class="dSec" id="dgSecMir"><summary><span>Mirror links</span><span class="dSecSum" id="dgSumMir"></span></summary>' +
+      '<div id="dgMirList"></div>' +
+      '<div class="meta" style="font-size:11px;margin:6px 0;">Backup links for the same file. If the main link fails, the next one is used and the download carries on.</div>' +
+      '<input type="text" id="dgMirUrl" placeholder="Paste a mirror link (https://...)" style="width:100%;box-sizing:border-box;">' +
+      '<div class="actions"><button id="dgMirAdd">' + iconSvg('add') + 'Add mirror</button></div>' +
+      '<div class="meta" id="dgMirMsg"></div>' +
+    '</details>' +
+    '<div class="actions" style="margin-top:14px;">' +
+      '<button class="danger" id="dgDelete">' + iconSvg('trashred') + 'Delete</button>' +
+    '</div>';
+  const id = it.id;
+  directDetailsGroup = (it.zipEntry && it.zipGroup) ? it.zipGroup : '';
+  document.getElementById('dgPlay').onclick = function() { directPlay(id); };
+  document.getElementById('dgStream').onchange = async function() {
+    const cb = this;
+    dStreamBusy = true;
+    const d = await dApi('action', { id: id, action: 'stream', on: cb.checked });
+    if (!d.ok) { cb.checked = false; dToast(d.error || 'Could not change streaming'); }
+    else dToast(cb.checked ? 'Now downloading in order' : 'Back to the normal download');
+    dStreamBusy = false;
+    directRefresh();
+  };
+  document.getElementById('dgPause').onclick = function() { if (dDetItem && dDetItem.groupRow) dGroupAct(dDetItem.groupRow, 'pause'); else dSimpleAct(directDetailsId, 'pause'); };
+  document.getElementById('dgResume').onclick = function() { if (dDetItem && dDetItem.groupRow) dGroupAct(dDetItem.groupRow, 'resume'); else dSimpleAct(directDetailsId, 'resume'); };
+  document.getElementById('dgRetry').onclick = function() { if (dDetItem && dDetItem.groupRow) dGroupAct(dDetItem.groupRow, 'retry'); else dSimpleAct(directDetailsId, 'retry'); };
+  document.getElementById('dgRefresh').onclick = function() {
+    document.getElementById('dgRefreshBox').style.display = '';
+    document.getElementById('dgRefreshMsg').textContent = '';
+    document.getElementById('dgRefreshUrl').focus();
+  };
+  document.getElementById('dgMirAdd').onclick = async function() {
+    const msg = document.getElementById('dgMirMsg');
+    const u = document.getElementById('dgMirUrl').value.trim();
+    if (!/^https?:\/\//i.test(u)) { msg.style.color = '#FF5252'; msg.textContent = 'Enter a link that starts with http:// or https://'; return; }
+    msg.style.color = '#FFC107'; msg.textContent = 'Checking the link...';
+    const d = await dApi('action', { id: directDetailsId, action: 'mirror_add', url: u });
+    if (d.ok) {
+      document.getElementById('dgMirUrl').value = '';
+      msg.style.color = '#4CAF50'; msg.textContent = '\u2713 Added';
+      directRefresh();
+    } else { msg.style.color = '#FF5252'; msg.textContent = d.error || 'Could not add that link'; }
+  };
+  document.getElementById('dgRefreshCancel').onclick = function() { document.getElementById('dgRefreshBox').style.display = 'none'; };
+  document.getElementById('dgRefreshGo').onclick = async function() {
+    const msg = document.getElementById('dgRefreshMsg');
+    const u = document.getElementById('dgRefreshUrl').value.trim();
+    if (!/^https?:\/\//i.test(u)) { msg.style.color = '#FF5252'; msg.textContent = 'Enter a link that starts with http:// or https://'; return; }
+    msg.style.color = '#FFC107'; msg.textContent = 'Checking the new link...';
+    const grp = (dDetItem && dDetItem.groupRow) ? dDetItem.groupRow : null;
+    const d = grp ? await dApi('group_action', { group: grp.group, action: 'refresh_link', url: u })
+                  : await dApi('action', { id: directDetailsId, action: 'refresh_link', url: u });
+    if (d.ok) {
+      document.getElementById('dgRefreshBox').style.display = 'none';
+      document.getElementById('dgRefreshUrl').value = '';
+      dToast('Link refreshed - continuing');
+      directRefresh();
+    } else { msg.style.color = '#FF5252'; msg.textContent = d.error || 'Could not use that link'; }
+  };
+  document.getElementById('dgCancel').onclick = function() {
+    if (dDetItem && dDetItem.groupRow) dGroupCardAction(dDetItem.groupRow.id, 'cancel');
+    else if (dDetItem) directAskCancel(dDetItem);
+  };
+  document.getElementById('dgDelete').onclick = function() {
+    if (dDetItem && dDetItem.groupRow) dGroupCardAction(dDetItem.groupRow.id, 'delete');
+    else if (dDetItem) directAskDelete(dDetItem);
+  };
+  document.getElementById('dgSave').onclick = function() { dSaveToDevice(id); };
+  document.getElementById('dgCopy').onclick = async function() {
+    const link = dDetItem ? dDetItem.url : '';
+    try { await navigator.clipboard.writeText(link); dToast('Link copied'); }
+    catch (e) { window.prompt('Copy the link:', link); }
+  };
+  document.getElementById('dgCopyName').onclick = async function() {
+    const nm = dDetItem ? dDetItem.name : '';
+    try { await navigator.clipboard.writeText(nm); dToast('Name copied'); }
+    catch (e) { window.prompt('Copy the name:', nm); }
+  };
+  dPrioButtons(document.getElementById('dgPrio'), it.priority, async function(v) {
+    const ids = (dDetItem && dDetItem.groupRow) ? dDetItem.groupRow.live.map(function(m) { return m.id; }) : [directDetailsId];
+    for (const x of ids) await dApi('action', { id: x, action: 'priority', value: v });
+    directRefresh();
+  });
+  dConnChooser(document.getElementById('dgConn'), it.unlimited, it.customConn, 'This download: ', async function(u, n) {
+    const ids = (dDetItem && dDetItem.groupRow) ? dDetItem.groupRow.live.map(function(m) { return m.id; }) : [directDetailsId];
+    let d = { ok: true };
+    for (const x of ids) { d = await dApi('action', { id: x, action: 'connections', unlimited: u, custom: n }); if (!d.ok) break; }
+    if (d.ok) { dToast(ids.length > 1 ? 'Applied to all files of this ZIP' : 'Applied to this download now'); directRefresh(); return true; }
+    dToast(d.error || 'Could not apply');
+    return false;
+  });
+  (function() {
+    document.getElementById('dgFinNotify').checked = !!it.finNotify;
+    document.getElementById('dgFinOpen').checked = !!it.finOpen;
+    document.getElementById('dgFinUnzip').checked = !!it.finUnzip;
+    document.getElementById('dgFinDel').checked = !!it.finDelZip;
+    const syncDel = function() {
+      const u = document.getElementById('dgFinUnzip').checked;
+      document.getElementById('dgFinDel').disabled = !u;
+      if (!u) document.getElementById('dgFinDel').checked = false;
+    };
+    syncDel();
+    document.getElementById('dgFinUnzip').onchange = syncDel;
+    document.getElementById('dgFinOk').onclick = async function() {
+      const grp = (dDetItem && dDetItem.groupRow) ? dDetItem.groupRow : null;
+      const ids = grp ? grp.live.map(function(m) { return m.id; }) : [directDetailsId];
+      let d = { ok: true };
+      for (const x of ids) {
+        d = await dApi('action', { id: x, action: 'finish_set',
+          notify: document.getElementById('dgFinNotify').checked,
+          open: grp ? false : document.getElementById('dgFinOpen').checked,
+          unzip: grp ? false : document.getElementById('dgFinUnzip').checked,
+          delzip: grp ? false : document.getElementById('dgFinDel').checked });
+        if (!d.ok) break;
+      }
+      dToast(d.ok ? (grp ? 'Saved. It applies to all files of this ZIP' : 'Saved. It is used when this download finishes') : (d.error || 'Could not save'));
+    };
+  })();
+  (function() {
+    const algo = it.csAlgo || 'SHA-256';
+    document.querySelectorAll('input[name=dgCsAlgo]').forEach(function(r) { r.checked = (r.value === algo); });
+    document.getElementById('dgCsExp').value = it.csExpected || '';
+    document.getElementById('dgCsAuto').checked = !!it.csAuto;
+    function body() {
+      let a = 'SHA-256';
+      document.querySelectorAll('input[name=dgCsAlgo]').forEach(function(r) { if (r.checked) a = r.value; });
+      return { id: directDetailsId, action: 'checksum_set', algo: a, expected: document.getElementById('dgCsExp').value, auto: document.getElementById('dgCsAuto').checked };
+    }
+    document.getElementById('dgCsSave').onclick = async function() {
+      const d = await dApi('action', body());
+      dToast(d.ok ? 'Checksum saved' : (d.error || 'Could not save'));
+    };
+    document.getElementById('dgCsRun').onclick = async function() {
+      let d = await dApi('action', body());
+      if (d.ok) d = await dApi('action', { id: directDetailsId, action: 'checksum_run' });
+      if (!d.ok) dToast(d.error || 'Could not check');
+      else directRefresh();
+    };
+  })();
+  dSpeedChooser(document.getElementById('dgSpeed'), it.speedLimit, 'This download: ', async function(k) {
+    const ids = (dDetItem && dDetItem.groupRow) ? dDetItem.groupRow.live.map(function(m) { return m.id; }) : [directDetailsId];
+    let d = { ok: true };
+    for (const x of ids) { d = await dApi('action', { id: x, action: 'speedlimit', kbps: k }); if (!d.ok) break; }
+    if (d.ok) { dToast(ids.length > 1 ? 'Applied to all files of this ZIP' : 'Applied to this download now'); directRefresh(); return true; }
+    dToast(d.error || 'Could not apply');
+    return false;
+  });
+  // Comment (built once)
+  document.getElementById('dPane8').innerHTML =
+    '<div class="meta">Your own note about this download. It is saved with it.</div>' +
+    '<div class="row"><textarea id="dComment" rows="5" placeholder="Write a note..." style="width:100%;box-sizing:border-box;"></textarea></div>' +
+    '<div class="actions"><button id="dCommentSave">' + iconSvg('save') + 'Save note</button></div>';
+  document.getElementById('dComment').value = it.comment || '';
+  document.getElementById('dCommentSave').onclick = async function() {
+    const d = await dApi('action', { id: id, action: 'comment', text: document.getElementById('dComment').value });
+    dToast(d.ok ? 'Note saved' : (d.error || 'Could not save'));
+  };
+  dZipBuiltFor = '';
+  const firstTab = dPendingTab;
+  dPendingTab = 0;
+  dSelectTab(firstTab);
+}
+
+function dSelectTab(i) {
+  directTab = i;
+  for (let j = 0; j < D_TABS.length; j++) {
+    const p = document.getElementById('dPane' + j);
+    if (p) p.style.display = (j === i) ? 'block' : 'none';
+  }
+  document.querySelectorAll('#dDetTabs button').forEach(function(b) {
+    const on = Number(b.dataset.tab) === i;
+    b.className = on ? '' : 'secondary';
+  });
+  if (dDetItem) dFillTab(dDetItem);
+}
+
+async function directDetailsTick() {
+  const id = directDetailsId;
+  if (!id) return;
+  let d;
+  try { d = await dApi('item?id=' + encodeURIComponent(id)); } catch (e) { return; }
+  if (id !== directDetailsId) return;
+  if (!d.ok) {
+    // A file of the ZIP was unticked: carry on with another file of the same ZIP.
+    if (directDetailsGroup) {
+      const gr = dRows.find(function(r) { return r.isGroup && r.group === directDetailsGroup; });
+      if (gr && gr.live.length > 0) { directDetailsId = gr.live[0].id; return; }
+    }
+    closeDirectDetails(); dToast(d.error || 'That download no longer exists'); return;
+  }
+  const view = dGroupView(d.item);
+  // Peers, Swarm and Statistics of a ZIP add up all of its files.
+  if (view.groupRow && (directTab === 2 || directTab === 5 || directTab === 7)) {
+    const items = [];
+    for (const m of view.groupRow.live) {
+      if (m.id === id) { items.push(d.item); continue; }
+      try { const r = await dApi('item?id=' + encodeURIComponent(m.id)); if (r.ok) items.push(r.item); } catch (e) { }
+    }
+    if (id !== directDetailsId) return;
+    dGroupMerge(view, items);
+  }
+  dDetItem = view;
+  if (!dDetBuilt) dBuildDetails(view);
+  dFillHdrAct(view);
+  dFillHead(view);
+  dFillTab(view);
+}
+
+// Pause / Resume and Delete stay in the header of the details screen (like the app's blue bar).
+function dFillHdrAct(it) {
+  const act = document.getElementById('dHdrAct');
+  if (!act) return;
+  if (!act.dataset.init) {
+    act.dataset.init = '1';
+    act.innerHTML = '<button class="secondary" id="dHdrPause" style="padding:6px 10px;"></button>' +
+      '<button class="secondary" id="dHdrDelete" style="padding:6px 10px;" title="Delete">' + iconSvg('trashred') + '</button>';
+    document.getElementById('dHdrPause').onclick = function() {
+      const cur = dDetItem;
+      if (!cur) return;
+      const act2 = document.getElementById('dHdrPause').dataset.k === 'play' ? 'resume' : 'pause';
+      if (cur.groupRow) dGroupAct(cur.groupRow, act2); else dSimpleAct(directDetailsId, act2);
+    };
+    document.getElementById('dHdrDelete').onclick = function() {
+      if (dDetItem && dDetItem.groupRow) dGroupCardAction(dDetItem.groupRow.id, 'delete');
+      else if (dDetItem) directAskDelete(dDetItem);
+    };
+  }
+  const pb = document.getElementById('dHdrPause');
+  const want = (!it.canPause && it.canResume) ? 'play' : 'pause';
+  if (pb.dataset.k !== want) { pb.dataset.k = want; pb.innerHTML = iconSvg(want); pb.title = want === 'play' ? 'Resume' : 'Pause'; }
+  pb.style.opacity = (it.canPause || it.canResume) ? '' : '0.35';
+}
+
+// A ZIP stands for all of its files: its General tab shows the totals of the whole ZIP, not one file.
+function dGroupView(it) {
+  if (!(it.zipEntry && it.zipGroup)) return it;
+  const gr = dRows.find(function(r) { return r.isGroup && r.group === it.zipGroup; });
+  if (!gr) return it;
+  const v = Object.assign({}, it);
+  let avg = 0, active = 0;
+  gr.live.forEach(function(m) { if (m.status === 'DOWNLOADING') avg += (m.avg || 0); active += (m.active || 0); });
+  v.groupRow = gr;
+  v.name = gr.name; v.status = gr.status; v.statusLabel = gr.statusLabel;
+  v.total = gr.total; v.done = gr.done; v.percent = gr.percent; v.speed = gr.speed; v.eta = gr.eta;
+  v.avg = avg; v.active = active; v.created = gr.created; v.priority = gr.priority; v.priorityName = dPrioName(gr.priority);
+  v.canPause = gr.canPause; v.canResume = gr.canResume; v.canCancel = gr.canCancel; v.canRetry = gr.canRetry;
+  v.canOpen = false; v.canStream = false; v.stream = false; v.canPlay = false;
+  v.connLabel = 'Files: ' + gr.live.length + '    Finished: ' + gr.finished;
+  v.filesLine = gr.live.length + (gr.live.length === 1 ? ' file' : ' files') + ' from this ZIP  (' + gr.finished + ' finished)';
+  return v;
+}
+
+function dGroupMerge(v, items) {
+  const p = { open: 0, finished: 0, waiting: 0, parts: 0, rows: [] };
+  let peak = 0, activeMs = 0, retries = 0, drops = 0, resumes = 0, limit = 0, created = v.created, completed = 0;
+  let worst = null, att = 0, ans = 0, drp = 0;
+  items.forEach(function(m) {
+    p.open += m.peers.open; p.finished += m.peers.finished; p.waiting += m.peers.waiting; p.parts += m.peers.parts;
+    m.peers.rows.forEach(function(r) { if (p.rows.length < 40) { const c = Object.assign({}, r); c.file = m.name; p.rows.push(c); } });
+    const s = m.stats;
+    if (s.activeMs > activeMs) activeMs = s.activeMs;
+    retries += s.retries; drops += s.drops; resumes += s.resumes;
+    if (s.serverLimit > limit) limit = s.serverLimit;
+    if (m.completed > completed) completed = m.completed;
+    const h = m.swarm.health;
+    if (h) { att += h.attempts; ans += h.answered; drp += h.dropped; if (!worst || h.score < worst.score) worst = h; }
+  });
+  // Graph: add up the samples of all files, newest at the end.
+  let n = 0;
+  items.forEach(function(m) { if (m.swarm.samples.length > n) n = m.swarm.samples.length; });
+  const samples = [];
+  for (let k = 0; k < n; k++) {
+    let t = 0, sp = 0, cn = 0;
+    items.forEach(function(m) {
+      const sm = m.swarm.samples;
+      const idx = sm.length - n + k;
+      if (idx < 0) return;
+      if (sm[idx][0] > t) t = sm[idx][0];
+      sp += sm[idx][1]; cn += sm[idx][2];
+    });
+    if (sp > peak) peak = sp;
+    samples.push([t, sp, cn]);
+  }
+  v.peers = p;
+  v.swarm = Object.assign({}, items.length ? items[0].swarm : { availability: '' }, {
+    health: worst ? { label: worst.label, score: worst.score, attempts: att, answered: ans, dropped: drp } : null,
+    samples: samples
+  });
+  v.stats = { peak: peak, activeMs: activeMs, retries: retries, drops: drops, resumes: resumes, serverLimit: limit };
+  v.completed = completed;
+}
+
+function dSet(id, text) { const el = document.getElementById(id); if (el && el.textContent !== text) el.textContent = text; }
+function dSetEnabled(id, on) { const b = document.getElementById(id); if (b) { b.disabled = !on; b.style.opacity = on ? '' : '0.4'; } }
+
+function dFillHead(it) {
+  dSet('dhName', it.name);
+  const st = document.getElementById('dhStatus');
+  dSet('dhStatus', it.statusLabel);
+  if (st) st.style.color = it.status === 'FAILED' ? '#FF5252' : '#FFC107';
+  const w = (it.percent >= 0 && it.percent < 100) ? it.percent : 0;
+  const fill = document.getElementById('dhFill');
+  if (fill && fill.style.width !== w + '%') fill.style.width = w + '%';
+  dSet('dhPct', dPct(it));
+  dSet('dhSize', 'Size: ' + (it.total > 0 ? dSize(it.total) : 'Unknown') + '    Downloaded: ' + dSize(it.done));
+  const sp = document.getElementById('dhSpeed');
+  if (it.status === 'DOWNLOADING') {
+    dSet('dhSpeed', '↓ ' + dSpeed(it.speed) + '  (average ' + dSpeed(it.avg) + ')    ETA ' + dEta(it.eta));
+    sp.style.display = '';
+  } else sp.style.display = 'none';
+  dSet('dhConn', (it.groupRow ? '' : 'Connections: ') + it.connLabel + (it.active > 0 ? '    Active connections: ' + it.active : ''));
+  const rdy = document.getElementById('dhReady');
+  if (rdy) {
+    dSet('dhReady', it.stream ? 'Ready to play: first ' + dSize(it.ready) : '');
+    rdy.style.display = it.stream ? '' : 'none';
+  }
+  const nt = document.getElementById('dhNote');
+  dSet('dhNote', it.note || '');
+  nt.style.display = it.note ? '' : 'none';
+}
+
+function dHealthColor(label) {
+  return label === 'Critical' ? '#FF5252' : (label === 'Weak' ? '#FFC107' : (label === 'Healthy' ? '#26C6DA' : '#4CD964'));
+}
+
+function dDrawGraph(canvas, samples) {
+  canvas._s = samples;
+  const dpr = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 300, h = 170;
+  canvas.width = Math.round(w * dpr);
+  canvas.height = Math.round(h * dpr);
+  const g = canvas.getContext('2d');
+  g.scale(dpr, dpr);
+  g.fillStyle = '#2D2D2D';
+  g.fillRect(0, 0, w, h);
+  if (samples.length < 2) {
+    g.fillStyle = '#FFFFFF';
+    g.font = '13px sans-serif';
+    // Waiting for data: a turning ring and dots that come and go.
+    const tm = Date.now();
+    const ang = (tm / 4) % 360 * Math.PI / 180;
+    g.strokeStyle = '#4DD0E1';
+    g.lineWidth = 2.5;
+    g.lineCap = 'round';
+    g.beginPath();
+    g.arc(22, h / 2, 8, ang, ang + 260 * Math.PI / 180);
+    g.stroke();
+    g.fillText('Collecting data' + '...'.slice(0, Math.floor(tm / 400) % 4), 40, h / 2 + 5);
+    canvas._s = samples;
+    if (!canvas._anim) {
+      canvas._anim = setInterval(function() {
+        if (!canvas.isConnected || canvas._s.length >= 2) { clearInterval(canvas._anim); canvas._anim = 0; return; }
+        dDrawGraph(canvas, canvas._s);
+      }, 50);
+    }
+    return;
+  }
+  let maxS = 1, maxC = 1;
+  samples.forEach(function(x) { if (x[1] > maxS) maxS = x[1]; if (x[2] > maxC) maxC = x[2]; });
+  const top = 24, gh = h - top - 8, step = w / 119;
+  function line(idx, max, color) {
+    g.strokeStyle = color;
+    g.lineWidth = 2;
+    g.lineJoin = 'round';
+    g.beginPath();
+    samples.forEach(function(x, i) {
+      const px = w - (samples.length - 1 - i) * step;
+      const py = top + gh - (x[idx] / max) * gh;
+      if (i === 0) g.moveTo(px, py); else g.lineTo(px, py);
+    });
+    g.stroke();
+  }
+  line(1, maxS, '#4CD964');
+  line(2, maxC, '#42A5F5');
+  g.font = '12px sans-serif';
+  g.fillStyle = '#4CD964';
+  g.fillText('speed (top ' + dSpeed(maxS) + ')', 8, 16);
+  g.fillStyle = '#42A5F5';
+  g.fillText('connections (top ' + maxC + ')', w / 2 + 8, 16);
+}
+
+// ---------------- Files tab of a download that comes from a ZIP ----------------
+let dZipBuiltFor = '';
+let dZipBusy = false;
+let dZipEntries = [];
+let dZipEls = {};
+let dZipHave = {};
+
+async function dZipTab(it) {
+  if (dZipBusy) return;
+  dZipBusy = true;
+  try {
+    const pane = document.getElementById('dPane1');
+    let d;
+    try { d = await dApi('zip_files?id=' + encodeURIComponent(it.id)); } catch (e) { return; }
+    if (directTab !== 1 || it.id !== directDetailsId) return;
+    if (!d || !d.ok) { if (d && d.error) pane.innerHTML = '<div class="meta">' + escapeHtml(d.error) + '</div>'; return; }
+    if (d.legacy) { dZipLegacy(pane, it); return; }
+    if (dZipBuiltFor !== d.group) dZipBuild(pane, d);
+    dZipUpdate(d);
+  } finally {
+    dZipBusy = false;
+  }
+}
+
+function dCanSwitchZip(it) {
+  if (it.zipEntry || !it.acceptRanges) return false;
+  if (it.status === 'COMPLETED' || it.status === 'CANCELLED') return false;
+  const path = String(it.url || '').split('#')[0].split('?')[0].toLowerCase();
+  const nm = String(it.name || '').toLowerCase();
+  return nm.endsWith('.zip') || path.endsWith('.zip');
+}
+
+async function dSwitchZipOpen(it, btn) {
+  if (document.getElementById('dSwitchOverlay')) return;
+  btn.disabled = true;
+  setBtnLabel(btn, 'files', 'Reading the ZIP index...');
+  let d;
+  try { d = await dApi('zip_list', { url: it.url }); } catch (e) { d = { ok: false, error: 'Could not read the ZIP' }; }
+  btn.disabled = false;
+  setBtnLabel(btn, 'files', 'Choose files inside the ZIP');
+  if (!d.ok) { dToast(d.error || 'Could not read the ZIP'); return; }
+  if (!d.entries || d.entries.length === 0) { dToast('No files that can be downloaded separately were found in this ZIP'); return; }
+  const ov = document.createElement('div');
+  ov.id = 'dSwitchOverlay';
+  ov.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.6);z-index:9998;display:flex;align-items:center;justify-content:center;padding:16px;';
+  const box = document.createElement('div');
+  box.style.cssText = 'background:#2B2D33;border-radius:16px;width:100%;max-width:560px;max-height:90vh;color:#fff;box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;';
+  box.innerHTML = '<div style="background:#353840;padding:14px 18px;border-bottom:3px solid #4DB6AC;font-size:20px;font-weight:bold;">Choose files</div>' +
+    '<div id="dSwCount" style="padding:10px 18px;color:#AAB2BD;"></div>' +
+    '<div id="dSwList" style="overflow:auto;padding:0 18px;flex:1 1 auto;"></div>' +
+    '<div class="actions" style="padding:10px 18px;"><button id="dSwAll"></button><button id="dSwNone"></button></div>' +
+    '<div class="actions" style="padding:0 18px 14px;"><button id="dSwGo"></button><button id="dSwCancel" class="secondary"></button></div>';
+  ov.appendChild(box);
+  document.body.appendChild(ov);
+  const list = document.getElementById('dSwList');
+  const cbs = [];
+  d.entries.forEach(function(e) {
+    const lab = document.createElement('label');
+    lab.style.cssText = 'display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-bottom:1px solid #444850;cursor:pointer;';
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.style.cssText = 'flex:none;margin-top:4px;';
+    const tx = document.createElement('span');
+    tx.style.cssText = 'word-break:break-all;';
+    tx.innerHTML = escapeHtml(e.path) + '<br><span style="color:#AAB2BD;font-size:13px;">' + escapeHtml(dSize(e.csize) + '  (unpacked ' + dSize(e.usize) + ')') + '</span>';
+    lab.appendChild(cb); lab.appendChild(tx);
+    list.appendChild(lab);
+    cbs.push({ cb: cb, e: e });
+    cb.addEventListener('change', upd);
+  });
+  function upd() {
+    let n = 0, sz = 0;
+    cbs.forEach(function(x) { if (x.cb.checked) { n++; sz += x.e.csize; } });
+    document.getElementById('dSwCount').textContent = 'Selected: ' + n + ' of ' + cbs.length + '  -  to download ' + dSize(sz);
+  }
+  upd();
+  setBtnLabel(document.getElementById('dSwAll'), 'selectall', 'All');
+  setBtnLabel(document.getElementById('dSwNone'), 'selectnone', 'None');
+  setBtnLabel(document.getElementById('dSwGo'), 'directlink', 'Download selected files');
+  setBtnLabel(document.getElementById('dSwCancel'), 'selectnone', 'Cancel');
+  document.getElementById('dSwAll').onclick = function() { cbs.forEach(function(x) { x.cb.checked = true; }); upd(); };
+  document.getElementById('dSwNone').onclick = function() { cbs.forEach(function(x) { x.cb.checked = false; }); upd(); };
+  document.getElementById('dSwCancel').onclick = function() { ov.remove(); };
+  ov.onclick = function(ev) { if (ev.target === ov) ov.remove(); };
+  document.getElementById('dSwGo').onclick = async function() {
+    const want = [];
+    cbs.forEach(function(x) { if (x.cb.checked) want.push(x.e.local); });
+    if (want.length === 0) { dToast('Tick at least one file'); return; }
+    if (!confirm('Switch to the chosen files?\n\nThe download of the whole ZIP (' + dSize(it.done) + ' so far) is stopped and removed. Only the ' + want.length + ' ticked file(s) are downloaded. The part of the whole ZIP already received is not reused.')) return;
+    let r;
+    try { r = await dApi('zip_switch', { id: it.id, offsets: want }); } catch (e) { r = { ok: false, error: 'Could not switch' }; }
+    if (!r.ok) { dToast(r.error || 'Could not switch'); return; }
+    ov.remove();
+    dToast('Downloading ' + r.added + ' file(s) from the ZIP');
+    closeDirectDetails();
+    directRefresh();
+  };
+}
+
+function dZipLegacy(pane, it) {
+  if (pane.dataset.legacy === '1') return;
+  pane.dataset.legacy = '1';
+  dZipBuiltFor = '';
+  pane.innerHTML = '<div class="meta">This download was added before the list of the ZIP\'s files was saved.</div>' +
+    '<div class="actions"><button id="dZipShowAll" style="background:#2E7D32;border-color:#66BB6A;color:#fff;"></button></div>';
+  const b = document.getElementById('dZipShowAll');
+  setBtnLabel(b, 'files', 'Show all files in this ZIP');
+  b.onclick = async function() {
+    b.disabled = true;
+    setBtnLabel(b, 'files', 'Reading the ZIP index...');
+    let r;
+    try { r = await dApi('zip_attach', { id: it.id }); } catch (e) { r = { ok: false, error: 'Could not read the ZIP' }; }
+    if (!r.ok) {
+      dToast(r.error || 'Could not read the ZIP');
+      b.disabled = false;
+      setBtnLabel(b, 'files', 'Show all files in this ZIP');
+      return;
+    }
+    pane.dataset.legacy = '';
+    directRefresh();
+  };
+}
+
+function dZipCount() {
+  let n = 0;
+  dZipEntries.forEach(function(e) { const el = dZipEls[e.local]; if (el && el.cb.checked) n++; });
+  const c = document.getElementById('dZipCount');
+  if (c) c.textContent = n + ' of ' + dZipEntries.length + ' selected';
+}
+
+function dZipBuild(pane, d) {
+  pane.dataset.legacy = '';
+  dZipBuiltFor = d.group;
+  dZipEntries = d.entries;
+  dZipEls = {};
+  dZipHave = {};
+  pane.innerHTML =
+    '<div style="font-size:16px;font-weight:bold;color:#4DD0E1;">' + d.entries.length + ' files in this ZIP</div>' +
+    '<div id="dZipList"></div>' +
+    '<div style="position:sticky;bottom:0;z-index:3;background:var(--bg);border-top:1px solid var(--border-strong);padding:10px 0 4px;margin-top:10px;">' +
+      '<div class="meta" id="dZipCount" style="color:var(--text);font-weight:bold;"></div>' +
+      '<div class="actions" style="margin:6px 0;"><button class="secondary" id="dZipAll">' + iconSvg('selectall') + 'Select All</button>' +
+      '<button class="secondary" id="dZipNone">' + iconSvg('selectnone') + 'Select None</button></div>' +
+      '<div class="actions" style="margin:0;"><button id="dZipApply">' + iconSvg('download') + 'Apply file selection</button></div>' +
+    '</div>';
+  const list = document.getElementById('dZipList');
+  d.entries.forEach(function(e) {
+    const lb = document.createElement('label');
+    lb.style.cssText = 'display:flex;align-items:flex-start;gap:10px;margin:6px 0;padding:8px 10px;border-radius:12px;background:var(--surface-alt);';
+    lb.innerHTML = '<input type="checkbox" style="margin-top:4px;"' + (e.has ? ' checked' : '') + '>' +
+      '<span style="word-break:break-all;flex:1;min-width:0;"><b>' + escapeHtml(e.path) + '</b>' +
+      '<div class="bar dZipBar" style="display:none;margin:6px 0 4px;"><div class="fill dZipFill"></div><span class="barText dZipPct"></span></div>' +
+      '<span class="dZipSt" style="white-space:pre-line;"></span></span>';
+    list.appendChild(lb);
+    const cb = lb.querySelector('input');
+    cb.addEventListener('change', dZipCount);
+    dZipEls[e.local] = { cb: cb, st: lb.querySelector('.dZipSt'), bar: lb.querySelector('.dZipBar'), fill: lb.querySelector('.dZipFill'), pct: lb.querySelector('.dZipPct') };
+  });
+  document.getElementById('dZipAll').onclick = function() { dZipEntries.forEach(function(e) { const el = dZipEls[e.local]; if (el && !el.cb.disabled) el.cb.checked = true; }); dZipCount(); };
+  document.getElementById('dZipNone').onclick = function() { dZipEntries.forEach(function(e) { const el = dZipEls[e.local]; if (el && !el.cb.disabled) el.cb.checked = false; }); dZipCount(); };
+  document.getElementById('dZipApply').onclick = dZipApply;
+}
+
+function dZipUpdate(d) {
+  dZipHave = {};
+  d.entries.forEach(function(e) {
+    const el = dZipEls[e.local];
+    if (!el) return;
+    const unp = 'unpacked ' + dSize(e.usize);
+    let text, color;
+    if (!e.has) {
+      text = 'Not downloading  -  ' + unp;
+      color = '';
+      el.cb.disabled = false;
+      if (el.bar) el.bar.style.display = 'none';
+    } else {
+      dZipHave[e.local] = e;
+      const pct = (e.percent >= 0 && (e.status === 'DOWNLOADING' || e.status === 'PAUSED')) ? '  ' + e.percent + '%' : '';
+      const label = e.status === 'COMPLETED' ? 'Completed' : e.statusLabel + pct;
+      text = label + '  -  ' + unp + '\n' + dSize(e.done || 0) + (e.total > 0 ? ' of ' + dSize(e.total) : '');
+      if (e.status === 'DOWNLOADING') {
+        text += '   \u2193 ' + dSpeed(e.speed || 0);
+        if (e.eta > 0) text += '   ETA ' + dEta(e.eta);
+      }
+      color = dValueColor(label);
+      if (el.bar) {
+        el.bar.style.display = '';
+        const pc = Number(e.percent);
+        const wd = (pc >= 0 && pc < 100) ? pc : 0;
+        if (el.fill.style.width !== wd + '%') el.fill.style.width = wd + '%';
+        const pt = pc >= 0 ? (pc >= 100 ? '100%' : pc.toFixed(0) + '%') : (e.status === 'COMPLETED' ? '100%' : '...');
+        if (el.pct.textContent !== pt) el.pct.textContent = pt;
+      }
+      el.cb.disabled = (e.status === 'COMPLETED');
+      if (e.status === 'COMPLETED') el.cb.checked = true;
+    }
+    if (el.st.textContent !== text) el.st.textContent = text;
+    el.st.style.color = color || 'var(--text-dim)';
+  });
+  dZipCount();
+}
+
+async function dZipApply() {
+  const id = directDetailsId;
+  if (!id) return;
+  const want = [];
+  let removing = 0;
+  dZipEntries.forEach(function(e) {
+    const el = dZipEls[e.local];
+    if (!el) return;
+    if (el.cb.checked) want.push(e.local);
+    else { const h = dZipHave[e.local]; if (h && h.status !== 'COMPLETED') removing++; }
+  });
+  const go = async function() {
+    let r;
+    try { r = await dApi('zip_apply', { id: id, offsets: want }); } catch (e) { r = { ok: false, error: 'Could not apply' }; }
+    if (!r.ok) { dToast(r.error || 'Could not apply'); return; }
+    dToast((r.added === 0 && r.removed === 0) ? 'Nothing to change' : 'Added ' + r.added + ', removed ' + r.removed);
+    dZipBuiltFor = '';
+    directRefresh();
+  };
+  if (removing > 0) {
+    webChoice('Direct download', 'Remove ' + removing + (removing === 1 ? ' file?' : ' files?'), [
+      { icon: 'trashred', label: 'Apply', hint: 'Unticked files that are not finished are stopped and removed. Finished files stay in the folder.' }
+    ], function(which) { if (which === 0) go(); });
+  } else {
+    go();
+  }
+}
+
+function dFillTab(it) {
+  const pane = document.getElementById('dPane' + directTab);
+  if (!pane) return;
+  dRowIdx = 0;
+  if (directTab === 0) {
+    const sv = !it.probed ? 'Not checked yet' : (it.acceptRanges ? 'Accepts ranges (several connections)' : 'Single connection (no range support)');
+    const html = dRow('Link', it.url) + dRow('Save to', it.folder) + (it.groupRow ? dRow('Files', it.filesLine) : dRow('File name', it.name)) +
+      dRow('Size', it.total > 0 ? dSize(it.total) : 'Unknown') + dRow('Average speed', it.avg > 0 ? dSpeed(it.avg) : '-') +
+      dRow('Server', sv) + dRow('Added', dDate(it.created));
+    const info = document.getElementById('dgInfo');
+    if (info.dataset.html !== html) { info.dataset.html = html; info.innerHTML = html; }
+    dSetEnabled('dgPause', it.canPause);
+    dSetEnabled('dgResume', it.canResume);
+    dSetEnabled('dgRetry', it.canRetry);
+    const canRef = it.groupRow ? it.groupRow.live.some(function(m) { return m.canRefresh; }) : (!it.zipEntry && it.canRefresh);
+    document.getElementById('dgRefreshRow').style.display = canRef ? '' : 'none';
+    if (!canRef) document.getElementById('dgRefreshBox').style.display = 'none';
+    document.getElementById('dgSecCs').style.display = (it.groupRow || it.zipEntry) ? 'none' : '';
+    document.getElementById('dgSecFin').style.display = (it.zipEntry && !it.groupRow) ? 'none' : '';
+    ['dgFinOpen', 'dgFinUnzip', 'dgFinDel'].forEach(function(n) { document.getElementById(n).parentElement.style.display = it.groupRow ? 'none' : 'block'; });
+    document.getElementById('dgFinHelp').textContent = it.groupRow
+      ? 'You get one notification when all the files of this ZIP are finished.'
+      : 'Unzipped into a folder next to the file, named like the ZIP. Android may not let an app open a file while it is in the background; then the notification opens it when you tap it.';
+    const sumC = (it.unlimited ? 'Unlimited' : 'Custom (' + it.customConn + ')') + ' \u00B7 ' + dLimitText(it.speedLimit) + ' \u00B7 ' + (it.priorityName || '');
+    const sumF = [it.finNotify ? 'Notification' : '', (!it.groupRow && it.finOpen) ? 'Open' : '', (!it.groupRow && it.finUnzip) ? 'Unzip' : ''].filter(Boolean).join(' \u00B7 ') || 'Nothing';
+    const sumK = it.groupRow ? '' : (it.csText || '');
+    [['dgSumConn', sumC], ['dgSumFin', sumF], ['dgSumCs', sumK]].forEach(function(p) {
+      const e = document.getElementById(p[0]);
+      if (e && e.textContent !== p[1]) e.textContent = p[1];
+    });
+    const secM = document.getElementById('dgSecMir');
+    const showM = !it.groupRow && !it.zipEntry && it.canMirror;
+    secM.style.display = showM ? '' : 'none';
+    if (showM) {
+      const rows = it.mirrors || [];
+      const sigM = rows.map(function(r) { return r.state + r.url; }).join('|');
+      const lst = document.getElementById('dgMirList');
+      if (lst.dataset.sig !== sigM) {
+        lst.dataset.sig = sigM;
+        lst.textContent = '';
+        rows.forEach(function(r) {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;padding:4px 0;';
+          const col = document.createElement('div');
+          col.style.cssText = 'flex:1;min-width:0;';
+          const a = document.createElement('div');
+          let host = r.url;
+          try { host = new URL(r.url).host; } catch (e) {}
+          a.textContent = host; a.title = r.url;
+          a.style.cssText = 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+          const b = document.createElement('div');
+          b.className = 'meta';
+          b.textContent = r.state === 'use' ? 'main \u2013 in use' : (r.state === 'failed' ? 'backup \u2013 failed' : 'backup');
+          b.style.color = r.state === 'use' ? '#4CAF50' : (r.state === 'failed' ? '#FF5252' : '');
+          col.appendChild(a); col.appendChild(b); row.appendChild(col);
+          if (r.state !== 'use') {
+            const x = document.createElement('span');
+            x.textContent = '\u2715'; x.style.cssText = 'cursor:pointer;padding:6px 10px;opacity:.7;';
+            x.onclick = async function() { await dApi('action', { id: directDetailsId, action: 'mirror_remove', url: r.url }); directRefresh(); };
+            row.appendChild(x);
+          }
+          lst.appendChild(row);
+        });
+      }
+      const sm = document.getElementById('dgSumMir');
+      const nm = rows.filter(function(r) { return r.state !== 'use'; }).length;
+      const txt = nm ? nm + ' backup' : 'None';
+      if (sm.textContent !== txt) sm.textContent = txt;
+    }
+    const finR = document.getElementById('dgFinRes');
+    if (finR.textContent !== (it.finResult || '')) finR.textContent = it.finResult || '';
+    dSetEnabled('dgCsRun', it.status === 'COMPLETED' && it.csState !== 'RUNNING');
+    const csr = document.getElementById('dgCsRes');
+    let csT = '', csC = '#FFC107';
+    if (it.csState === 'OK') { csT = '\u2713 Match - the file is intact'; csC = '#66BB6A'; }
+    else if (it.csState === 'BAD') { csT = '\u2717 Does not match - the file may be damaged\nCalculated: ' + it.csCalc; csC = '#FF5252'; }
+    else if (it.csState === 'CALC') csT = it.csAlgo + ': ' + it.csCalc;
+    else if (it.csState === 'RUNNING') csT = 'Checking...';
+    if (csr.textContent !== csT) csr.textContent = csT;
+    csr.style.color = csC;
+    dSetEnabled('dgCancel', it.canCancel);
+    dSetEnabled('dgSave', it.canOpen);
+    const sCb = document.getElementById('dgStream');
+    if (sCb && !dStreamBusy) {
+      if (sCb.checked !== !!it.stream) sCb.checked = !!it.stream;
+      sCb.disabled = !it.canStream;
+      dSet('dgStreamHelp', (it.canStream || it.stream) ? D_STREAM_HELP : D_STREAM_NO_RANGES);
+    }
+    const pb = document.getElementById('dgPlay');
+    if (pb) pb.style.display = it.canPlay ? '' : 'none';
+    // Streaming makes no sense for a whole ZIP: hide that part.
+    const stBox = document.getElementById('dgStream');
+    if (stBox && stBox.parentElement) stBox.parentElement.style.display = it.groupRow ? 'none' : '';
+    const stHelp = document.getElementById('dgStreamHelp');
+    if (stHelp) stHelp.style.display = it.groupRow ? 'none' : '';
+    const saveB = document.getElementById('dgSave');
+    if (saveB) saveB.style.display = it.groupRow ? 'none' : '';
+    const sb = document.getElementById('dgPrio');
+    const want = String(it.priority);
+    if (sb.dataset.p !== want) { sb.dataset.p = want; dPrioButtons(sb, it.priority, async function(v) { await dApi('action', { id: it.id, action: 'priority', value: v }); directRefresh(); }); }
+  } else if (directTab === 1 && it.zipEntry) {
+    dZipTab(it);
+  } else if (directTab === 1) {
+    const fw = (it.percent >= 0 && it.percent < 100) ? it.percent : 0;
+    pane.innerHTML = '<div style="font-size:16px;font-weight:bold;color:#4DD0E1;">1 file</div>' +
+      '<div class="bar" style="margin:8px 0;"><div class="fill" style="width:' + fw + '%"></div><span class="barText">' + dPct(it) + '</span></div>' +
+      dRow('File', it.name) +
+      dRow('Size', it.total > 0 ? dSize(it.total) : 'Unknown') +
+      dRow('Downloaded', dSize(it.done) + (it.percent >= 0 ? '  (' + it.percent + '%)' : '')) +
+      dRow('Status', it.statusLabel) +
+      (it.status === 'DOWNLOADING' ? dRow('Speed', dSpeed(it.speed) + '    ETA ' + dEta(it.eta)) : '') +
+      dRow('Priority', it.priorityName) + dRow('Folder', it.folder) +
+      (dCanSwitchZip(it) ? '<div class="actions"><button id="dSwitchZipBtn" style="background:#2E7D32;border-color:#66BB6A;color:#fff;"></button></div>' : '');
+    const sz = document.getElementById('dSwitchZipBtn');
+    if (sz) {
+      setBtnLabel(sz, 'files', 'Choose files inside the ZIP');
+      sz.onclick = function() { dSwitchZipOpen(it, sz); };
+    }
+  } else if (directTab === 2) {
+    const p = it.peers;
+    let h = '<div class="meta">A direct download has no peers: these are its connections to the server. Each one downloads its own part of the file.' + (it.groupRow ? ' This is the total of all ' + it.groupRow.live.length + ' files of the ZIP.' : '') + '</div>' +
+      dRow('Connections receiving data', String(it.active)) + dRow('Parts open now', String(p.open)) +
+      dRow('Parts finished', String(p.finished)) + dRow('Parts waiting', String(p.waiting)) + dRow('Parts in total', String(p.parts));
+    if (p.rows.length === 0) {
+      h += '<div class="meta" style="margin-top:12px;">' + (it.active > 0 ? 'No part is open at this moment.' : 'Not downloading right now.') + '</div>';
+    } else {
+      h += '<div class="meta" style="margin-top:12px;">Open now (part, range, done, speed):</div><div style="font-family:monospace;font-size:13px;overflow-x:auto;white-space:pre;">';
+      p.rows.forEach(function(r) {
+        h += '<span style="color:#FFCA28;font-weight:bold;">' + escapeHtml((r.file ? r.file + '  ' : '') + '#' + r.n) + '</span>   ' +
+          '<span style="color:#4DD0E1;">' + escapeHtml(dSize(r.start) + ' - ' + (r.end >= 0 ? dSize(r.end) : '?')) + '</span>   ' +
+          '<span style="color:#81C784;">' + escapeHtml(r.pct + '%') + '</span>   ' +
+          '<span style="color:#64B5F6;">' + escapeHtml(dSpeed(r.speed)) + '</span>\n';
+      });
+      h += '</div>';
+      if (p.open > p.rows.length) h += '<div class="meta">... and ' + (p.open - p.rows.length) + ' more</div>';
+    }
+    pane.innerHTML = h;
+  } else if (directTab === 3) {
+    const s = it.server;
+    const ans = s.httpCode === 206 ? '206 Partial Content (ranges work)' : (s.httpCode === 200 ? '200 OK' : (s.httpCode === 0 ? 'not checked yet' : String(s.httpCode)));
+    let h = '<div class="meta">A direct download has no trackers: this is the server it comes from.</div>' +
+      dRow('Host', s.host || '-') + dRow('IP address', s.ip || '-') +
+      dRow('Protocol', s.https ? 'HTTPS (encrypted)' : 'HTTP (not encrypted)') + dRow('HTTP answer', ans) +
+      dRow('Accepts ranges (several connections)', it.probed ? (it.acceptRanges ? 'Yes' : 'No') : '-') +
+      dRow('File type', s.contentType || '-') + dRow('Last modified', s.lastModified || '-') +
+      dRow('ETag', s.etag || '-') + dRow('Server software', s.software || '-');
+    h += dRow('Redirects', s.redirects.length === 0 ? 'none' : s.redirects.join('\n'));
+    pane.innerHTML = h;
+  } else if (directTab === 4) {
+    const s = it.server;
+    let h = '<div style="font-size:16px;font-weight:bold;color:#4DD0E1;">Sources: 1 (this server only, no mirrors)</div>' +
+      dRow('Link you gave', it.url) + dRow('Link it is downloaded from', s.finalUrl);
+    if (s.finalUrl !== it.url) {
+      const n = s.redirects.length || 1;
+      h += '<div class="meta" style="margin-top:6px;">(after ' + n + (n === 1 ? ' redirect)' : ' redirects)') + '</div>';
+    }
+    pane.innerHTML = h;
+  } else if (directTab === 5) {
+    const sw = it.swarm;
+    if (!document.getElementById('dswGraph')) {
+      pane.innerHTML = '<div id="dswAvail" style="font-size:17px;font-weight:bold;"></div>' +
+        '<div id="dswHealth" style="font-size:19px;font-weight:bold;margin-top:8px;"></div>' +
+        '<div id="dswScore" style="font-size:19px;font-weight:bold;"></div>' +
+        '<div id="dswAns" style="margin:8px 0 12px;"></div>' +
+        '<div style="font-size:17px;margin-bottom:4px;">Graph:</div>' +
+        '<div id="dswBar" style="display:flex;gap:2px;margin-bottom:14px;"></div>' +
+        '<div style="font-weight:bold;margin-bottom:6px;">Speed (last 2 minutes):</div>' +
+        '<canvas id="dswGraph" style="width:100%;height:170px;display:block;"></canvas>' +
+        '<div class="meta" style="margin-top:12px;">Guide:<br>Excellent: 90-100 &nbsp; Healthy: 70-89 &nbsp; Weak: 40-69 &nbsp; Critical: 0-39<br><br>' +
+        'A direct download has no seeds or peers. The score is worked out from this download: how many connections the server answered (50 points), how few were dropped (25 points) and how steady the speed is (25 points). Availability is 1.00 copies because one server holds the whole file.</div>';
+    }
+    dSet('dswAvail', 'Availability: ' + sw.availability);
+    const h = sw.health;
+    const he = document.getElementById('dswHealth'), sc = document.getElementById('dswScore');
+    if (!h) {
+      dSet('dswHealth', 'Health: no data yet'); he.style.color = '';
+      dSet('dswScore', 'Score: -'); sc.style.color = '';
+      dSet('dswAns', 'Start the download to measure it.');
+    } else {
+      dSet('dswHealth', 'Health: ' + h.label); he.style.color = dHealthColor(h.label);
+      dSet('dswScore', 'Score: ' + h.score + ' / 100'); sc.style.color = dHealthColor(h.label);
+      dSet('dswAns', 'Connections that answered: ' + h.answered + ' of ' + h.attempts + ' • Dropped connections: ' + h.dropped);
+    }
+    const barOn = !h ? 0 : (h.label === 'Critical' ? 2 : (h.label === 'Weak' ? 6 : (h.label === 'Healthy' ? 12 : 18)));
+    const barCol = !h ? '#4CD964' : (h.label === 'Critical' ? '#FF5252' : (h.label === 'Weak' ? '#FFA726' : (h.label === 'Healthy' ? '#C0CA33' : '#4CD964')));
+    const barEl = document.getElementById('dswBar');
+    const barSig = barOn + barCol;
+    if (barEl.dataset.sig !== barSig) {
+      barEl.dataset.sig = barSig;
+      let bh = '';
+      for (let k = 0; k < 18; k++) bh += '<i style="flex:1;height:22px;background:' + (k < barOn ? barCol : '#3A4150') + ';"></i>';
+      barEl.innerHTML = bh;
+    }
+    dDrawGraph(document.getElementById('dswGraph'), sw.samples);
+  } else if (directTab === 6) {
+    const pc = it.pieces;
+    if (!pc) {
+      pane.innerHTML = '<div class="meta">The size of the file is not known yet.</div>';
+      return;
+    }
+    let have = 0, down = 0, miss = 0, cells = '';
+    for (let i = 0; i < pc.cells.length; i++) {
+      const c = pc.cells.charAt(i);
+      if (c === '2') have++; else if (c === '1') down++; else miss++;
+      cells += '<span style="color:' + (c === '2' ? '#42A5F5' : (c === '1' ? '#4CD964' : '#6B7686')) + ';">\u25A0</span>';
+    }
+    const sw = function(c, t) { return '<span style="display:inline-block;width:14px;height:14px;background:' + c + ';border:1px solid #7F8FA8;vertical-align:-2px;margin-right:6px;"></span>' + t; };
+    pane.innerHTML = '<div class="meta" style="color:#fff;">' + sw('#42A5F5', 'Have') + ' &nbsp;&nbsp;&nbsp; ' + sw('#4CD964', 'Downloading now') + ' &nbsp;&nbsp;&nbsp; ' + sw('#6B7686', 'Missing') + '</div>' +
+      '<div style="font-size:17px;line-height:1.25;word-break:break-all;margin:10px 0;" class="dPiecesTxt">' + cells + '</div>' +
+      '<div>Blocks: ' + pc.cells.length + ' (each about ' + dSize(pc.block) + ')<br>Have: ' + have + ' &nbsp; Downloading: ' + down + ' &nbsp; Missing: ' + miss + '</div>';
+  } else if (directTab === 7) {
+    const s = it.stats;
+    const rows = [
+      ['Status', it.statusLabel], ['Downloaded', dSize(it.done)], ['Total size', it.total > 0 ? dSize(it.total) : 'Unknown'],
+      ['Progress', it.percent >= 0 ? it.percent + '%' : '-'], ['Connections setting', it.connLabel], ['Speed limit', dLimitText(it.speedLimit)],
+      ['Active connections', String(it.active)], ['Server limit found', s.serverLimit > 0 ? 'about ' + s.serverLimit : 'none'],
+      ['Download speed', dSpeed(it.speed)], ['Average speed', it.avg > 0 ? dSpeed(it.avg) : '-'],
+      ['Peak speed', s.peak > 0 ? dSpeed(s.peak) : '-'], ['ETA', it.status === 'DOWNLOADING' ? dEta(it.eta) : '--'],
+      ['Time active', dEta(s.activeMs / 1000)], ['Retries', String(s.retries)], ['Dropped connections', String(s.drops)],
+      ['Resumes', String(s.resumes)], ['Added', dDate(it.created)]
+    ];
+    if (!it.groupRow && !it.zipEntry) rows.splice(6, 0, ['Checksum', it.csText]);
+    if (it.status === 'COMPLETED' && it.completed > 0) rows.push(['Finished', dDate(it.completed)]);
+    pane.innerHTML = rows.map(function(r) { return dRow(r[0], r[1]); }).join('') +
+      '<div style="color:#4FD1C5;margin-top:14px;"><img src="' + AUTO_REFRESH_ICON + '" style="width:28px;height:28px;vertical-align:middle;margin-right:8px;">Auto-refresh: Every 1 second</div>';
+  }
+}
+
+(function() {
+  const cb = document.getElementById('dAddStream');
+  if (cb) cb.insertAdjacentHTML('afterend', iconSvg('stream').replace('class="ico"', 'class="ico" style="width:20px;height:20px;margin:0 6px 0 2px;vertical-align:-4px;"'));
+})();
+setInterval(directRefresh, 1000);
+directRefresh();
+
+// Search box and filter: the direct cards follow them like the torrent cards do.
+document.getElementById('torrentSearchInput').addEventListener('input', renderDirectCards);
+document.getElementById('clearTorrentSearchBtn').addEventListener('click', renderDirectCards);
+
 </script>
   <div id="statusBar"></div>
 </body>
