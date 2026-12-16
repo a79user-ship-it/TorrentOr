@@ -38,6 +38,31 @@ object TabIcons {
 
     private val ICONS: Map<String, List<Layer>> by lazy {
         mapOf(
+        "openapp" to listOf(
+            s("M10 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-5", "#64B5F6", 2.2f),
+            s("M14 3h7v7M21 3l-9 9", "#8BC34A", 2.4f)
+        ),
+        "mi_exact" to listOf(
+            s("M2.5 12a9.5 9.5 0 1 0 19 0a9.5 9.5 0 1 0 -19 0z", "#FFFFFF", 1.9f),
+            s("M7.4 12a4.6 4.6 0 1 0 9.2 0a4.6 4.6 0 1 0 -9.2 0z", "#C5E86C", 1.9f),
+            fs("M11 12a1 1 0 1 0 2 0a1 1 0 1 0 -2 0z", "#C5E86C", "#C5E86C", 1f),
+            s("M12 2.5v3M12 18.5v3M2.5 12h3M18.5 12h3", "#FFFFFF", 1.9f)
+        ),
+        "mi_light" to listOf(
+            fs("M13.5 1.5L4.5 13.5h6.5l-1.5 9 9.5-12.5H12.5z", "#C5E86C", "#C5E86C", 1.9f)
+        ),
+        "mediainfo" to listOf(
+            s("M4.5 1h12a3.5 3.5 0 0 1 3.5 3.5v12a3.5 3.5 0 0 1-3.5 3.5h-12A3.5 3.5 0 0 1 1 16.5v-12A3.5 3.5 0 0 1 4.5 1z", "#FFFFFF", 1.9f),
+            fs("M8.6 6.2v8.6l7-4.3z", "#C5E86C", "#C5E86C", 1.2f),
+            s("M27.5 1h12a3.5 3.5 0 0 1 3.5 3.5v12a3.5 3.5 0 0 1-3.5 3.5h-12a3.5 3.5 0 0 1-3.5-3.5v-12A3.5 3.5 0 0 1 27.5 1z", "#FFFFFF", 1.9f),
+            s("M30.8 15.3V7.3l6-1.4v8.2", "#C5E86C", 1.9f),
+            fs("M27 15.5a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z", "#C5E86C", "#C5E86C", 0.8f),
+            fs("M33.1 14.3a1.9 1.9 0 1 0 3.8 0a1.9 1.9 0 1 0 -3.8 0z", "#C5E86C", "#C5E86C", 0.8f),
+            s("M50.5 1h12a3.5 3.5 0 0 1 3.5 3.5v12a3.5 3.5 0 0 1-3.5 3.5h-12a3.5 3.5 0 0 1-3.5-3.5v-12A3.5 3.5 0 0 1 50.5 1z", "#FFFFFF", 1.9f),
+            s("M51.5 7h10M51.5 10.5h10M51.5 14h6.5", "#C5E86C", 1.9f),
+            fs("M61.4 16.8a4.6 4.6 0 1 0 9.2 0a4.6 4.6 0 1 0 -9.2 0z", "#0B6E4F", "#C5E86C", 1.9f),
+            s("M69.3 20.1l3.2 3.2", "#C5E86C", 2.3f)
+        ),
         "general" to listOf(
             f("M2 12a10 10 0 1 0 20 0a10 10 0 1 0 -20 0z", "#42A5F5"),
             s("M12 11v6", "#FFFFFF", 2.6f),
@@ -884,7 +909,7 @@ object TabIcons {
         val gap = (gapDp * density).toInt()
 
         view.setCompoundDrawablesRelativeWithIntrinsicBounds(
-            ColorIconDrawable(layers, size, gap, view, if (leftAligned) 3 else 0),
+            ColorIconDrawable(layers, size, gap, view, if (leftAligned) 3 else 0, WIDE[name] ?: 24f),
             null,
             null,
             null
@@ -921,6 +946,9 @@ object TabIcons {
     // Draws the coloured shapes scaled from the 24x24 design box to the bounds.
     private val pathCache = HashMap<String, Path>()
 
+    // Icons wider than tall: width of their drawing area (height is always 24).
+    private val WIDE: Map<String, Float> = mapOf("mediainfo" to 75f)
+
     private class ColorIconDrawable(
         layers: List<Layer>,
         private val sizePx: Int,
@@ -928,8 +956,10 @@ object TabIcons {
         private val owner: TextView,
         // 0 = the only icon (left), 1 = left of a pair, 2 = right of a pair,
         // 3 = left icon that is not shifted (headings)
-        private val side: Int = 0
+        private val side: Int = 0,
+        private val viewW: Float = 24f
     ) : Drawable() {
+        private val iconW: Int = (sizePx * viewW / 24f).toInt()
 
         private class Shape(val path: Path, val layer: Layer)
 
@@ -963,7 +993,7 @@ object TabIcons {
             val shift = if (side == 3) {
                 0f
             } else if (side == 0) {
-                maxOf(0f, (contentWidth - sizePx - gapPx - textWidth) / 2f)
+                maxOf(0f, (contentWidth - iconW - gapPx - textWidth) / 2f)
             } else {
                 // Icon, text and icon form one group; centre it. The left
                 // icon moves right by this much, the right icon moves left.
@@ -976,7 +1006,7 @@ object TabIcons {
 
             canvas.save()
             canvas.translate(b.left.toFloat() + shift, b.top.toFloat())
-            val scale = b.width() / 24f
+            val scale = b.width() / viewW
             canvas.scale(scale, scale)
 
             for (shape in shapes) {
@@ -1003,7 +1033,7 @@ object TabIcons {
             canvas.restore()
         }
 
-        override fun getIntrinsicWidth(): Int = sizePx
+        override fun getIntrinsicWidth(): Int = iconW
         override fun getIntrinsicHeight(): Int = sizePx
 
         override fun setAlpha(alpha: Int) {

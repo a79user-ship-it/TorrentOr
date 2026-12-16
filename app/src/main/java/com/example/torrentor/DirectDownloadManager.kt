@@ -3549,6 +3549,15 @@ object DirectWebApi {
                     return sb.toString()
                 }
 
+                method == "GET" && (name == "mediainfo" || name == "mediainfolight") -> {
+                    val item = DirectDownloadManager.find(id ?: "") ?: return err("That download no longer exists")
+                    if (item.status != DirectStatus.COMPLETED) return err("The file is not finished yet")
+                    val f = File(item.folder, item.fileName)
+                    if (!f.exists()) return err("The file is not on the phone")
+                    val text = (if (name == "mediainfolight") MediaInfoNative.lightReport(f.absolutePath) else MediaInfoNative.report(f.absolutePath)) ?: return err("MediaInfo could not read this file")
+                    return "{\"ok\":true,\"name\":" + q(item.fileName) + ",\"text\":" + q(text) + "}"
+                }
+
                 method == "GET" && name == "settings" ->
                     return "{\"ok\":true,\"settings\":" + settingsJson() + ",\"defaultFolder\":" + q(defaultFolder) + "}"
 
@@ -4592,6 +4601,7 @@ object DirectDownloadUi {
     private const val K_ONCARD = 3
     private const val K_PURPLE = 4
     private const val K_TEAL = 5
+    private const val K_MEDIA = 6
 
     private fun theme(): DirectTheme {
         val t = try { themeProvider?.invoke() } catch (e: Exception) { null }
@@ -4628,7 +4638,7 @@ object DirectDownloadUi {
                 t.startsWith("time active") || t.startsWith("elapsed") -> "clock"
             t.startsWith("priority") -> "priority"
             t.startsWith("status") -> "general"
-            t.startsWith("downloaded") -> "download"
+            t.startsWith("downloaded") -> "directlink"
             t.startsWith("progress") || t.startsWith("health") || t.startsWith("score") -> "statistics"
             t.startsWith("retries") -> "refresh"
             t.startsWith("resumes") -> "play"
@@ -4845,9 +4855,10 @@ object DirectDownloadUi {
             K_ONCARD -> makePressable(b, blend(t.card, Color.BLACK, 0.35f), WHITE, 10, blend(t.card, Color.WHITE, 0.35f))
             K_PURPLE -> makePressable(b, Color.parseColor("#7B1FA2"), WHITE, 12, Color.parseColor("#CE93D8"))
             K_TEAL -> makePressable(b, Color.parseColor("#2E7D32"), WHITE, 12, Color.parseColor("#66BB6A"))
+            K_MEDIA -> makePressable(b, Color.parseColor("#0B6E4F"), WHITE, 12, Color.parseColor("#8BC34A"))
             else -> makePressable(b, blend(t.page, Color.WHITE, 0.18f), WHITE, 12, blend(t.page, Color.WHITE, 0.35f))
         }
-        b.minHeight = dp(ctx, if (kind == K_ONCARD) 36 else 44)
+        b.minHeight = dp(ctx, if (kind == K_ONCARD) 36 else if (kind == K_MEDIA) 52 else 44)
     }
 
     private fun button(ctx: Context, text: String, kind: Int, icon: String? = null, iconDp: Int = 18): android.widget.TextView =
@@ -5991,6 +6002,97 @@ object DirectDownloadUi {
         }
     }
 
+    /** The exact MediaInfo report of a file (same text as MediaInfo and ruTorrent), in a full-screen window. */
+    fun showMediaInfo(activity: android.app.Activity, file: File) {
+        if (!file.exists() || !file.isFile) {
+            toast(activity, "The file is not on the phone yet")
+            return
+        }
+        val dens = activity.resources.displayMetrics.density
+        val dlg = fullScreenDialog(activity)
+        val root = android.widget.LinearLayout(activity)
+        root.orientation = android.widget.LinearLayout.VERTICAL
+        root.setBackgroundColor(Color.rgb(10, 22, 40))
+        root.addView(topBar(activity, "Media info") { dlg.dismiss() })
+
+        val exactB = button(activity, "Exact", K_MEDIA, "mi_exact", 22)
+        val lightB = button(activity, "Light", K_MEDIA, "mi_light", 22)
+        val modeRow = twoButtons(activity, exactB, lightB)
+        modeRow.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 4))
+        root.addView(modeRow)
+
+        val scroll = android.widget.ScrollView(activity)
+        val hscroll = android.widget.HorizontalScrollView(activity)
+        val tv = android.widget.TextView(activity)
+        tv.typeface = android.graphics.Typeface.MONOSPACE
+        tv.textSize = 13f
+        tv.setTextColor(WHITE)
+        tv.setTextIsSelectable(true)
+        tv.setPadding(dp(activity, 14), dp(activity, 12), dp(activity, 14), dp(activity, 12))
+        tv.text = "Reading " + file.name + " ..."
+        hscroll.addView(tv)
+        scroll.addView(hscroll)
+
+        // Pinch with two fingers to zoom the report in and out.
+        var reportSp = 13f
+        val pinch = android.view.ScaleGestureDetector(activity, object : android.view.ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: android.view.ScaleGestureDetector): Boolean {
+                reportSp = (reportSp * d.scaleFactor).coerceIn(6f, 44f)
+                tv.textSize = reportSp
+                return true
+            }
+        })
+        val zoomLayer = object : android.widget.FrameLayout(activity) {
+            override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+                pinch.onTouchEvent(ev)
+                if (pinch.isInProgress || ev.pointerCount > 1) return true
+                return super.dispatchTouchEvent(ev)
+            }
+        }
+        zoomLayer.addView(scroll, android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.MATCH_PARENT))
+        root.addView(zoomLayer, android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        val copyB = button(activity, "Copy", K_SECONDARY, "copy")
+        val closeB = button(activity, "Close", K_SECONDARY, "selectnone")
+        val bottom = twoButtons(activity, copyB, closeB)
+        bottom.setPadding(dp(activity, 12), dp(activity, 8), dp(activity, 12), dp(activity, 12))
+        root.addView(bottom)
+        var report = ""
+        copyB.setOnClickListener {
+            if (report.isEmpty()) return@setOnClickListener
+            val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+            cm.setPrimaryClip(android.content.ClipData.newPlainText("Media info", report))
+            toast(activity, "Copied")
+        }
+        closeB.setOnClickListener { dlg.dismiss() }
+        dlg.setContentView(root)
+        dlg.show()
+
+        var seq = 0
+        fun load(light: Boolean) {
+            val mine = ++seq
+            exactB.alpha = if (light) 0.55f else 1f
+            lightB.alpha = if (light) 1f else 0.55f
+            report = ""
+            tv.text = "Reading " + file.name + " ..."
+            Thread {
+                val text = if (light) MediaInfoNative.lightReport(file.absolutePath) else MediaInfoNative.report(file.absolutePath)
+                activity.runOnUiThread {
+                    if (mine != seq) return@runOnUiThread
+                    if (text == null) {
+                        tv.text = if (light) "The built-in Android tools could not read this file." else "MediaInfo could not read this file."
+                    } else {
+                        report = text
+                        tv.text = text
+                    }
+                }
+            }.start()
+        }
+        exactB.setOnClickListener { load(false) }
+        lightB.setOnClickListener { load(true) }
+        load(false)
+    }
+
     /** Opens a finished file with the "Open with" chooser (VLC, a music player, ...). */
     fun openFileWith(activity: android.app.Activity, folder: String, fileName: String) {
         val f = File(folder, fileName)
@@ -7012,6 +7114,18 @@ object DirectDownloadUi {
         btnBox.addView(twoButtons(activity, openB, copyB))
         val copyNameB = button(activity, "Copy name", K_SECONDARY, "copy")
         btnBox.addView(twoButtons(activity, shareB, copyNameB))
+        val infoB = button(activity, "Media info", K_MEDIA, "mediainfo", 24)
+        val infoLp = android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
+        infoLp.topMargin = dp(activity, 10)
+        btnBox.addView(infoB, infoLp)
+        infoB.setOnClickListener {
+            val cur = DirectDownloadManager.find(id) ?: return@setOnClickListener
+            if (cur.status != DirectStatus.COMPLETED) {
+                toast(activity, "The file is not finished yet")
+                return@setOnClickListener
+            }
+            showMediaInfo(activity, File(cur.folder, cur.fileName))
+        }
         val dlp = android.widget.LinearLayout.LayoutParams(android.view.ViewGroup.LayoutParams.MATCH_PARENT, android.view.ViewGroup.LayoutParams.WRAP_CONTENT)
         dlp.topMargin = dp(activity, 10)
         general.addView(deleteB, dlp)
@@ -7574,7 +7688,8 @@ object DirectDownloadUi {
                     }
                     setEnabledLook(cancelB, if (isGroup) gm.any { canCancel(it.status) } else canCancel(st))
                     setEnabledLook(openB, !isGroup && st == DirectStatus.COMPLETED)
-                    if (isGroup) openB.visibility = android.view.View.GONE
+                    setEnabledLook(infoB, !isGroup && st == DirectStatus.COMPLETED)
+                    if (isGroup) { openB.visibility = android.view.View.GONE; infoB.visibility = android.view.View.GONE }
                     val canS = DirectDownloadManager.canStream(item)
                     streamSyncing = true
                     if (streamCb.isChecked != item.stream) streamCb.isChecked = item.stream

@@ -49,3 +49,9 @@ target_link_libraries(
         libtorrent
         ${log-lib}
 )
+
+# ---- Exact MediaInfo output (separate library, the torrent engine is untouched) ----
+include(${CMAKE_CURRENT_SOURCE_DIR}/mediainfo.cmake)
+add_library(mediainfo_jni SHARED mediainfo_jni.cpp)
+set_target_properties(mediainfo_jni PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+target_link_libraries(mediainfo_jni mediainfo_static z ${log-lib})

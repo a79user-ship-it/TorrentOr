@@ -537,7 +537,7 @@ class MainActivity : AppCompatActivity() {
             text == "Open destination folder" -> "folder"
             text == "Choose file manager" -> "list"
             text == "Stream" -> "stream"
-            text == "Open" -> "files"
+            text == "Open" -> "openapp"
             text == "Open Site" -> "connection"
             text == "History" -> "clock"
             text == "Remove Feed" -> "trashred"
@@ -3366,7 +3366,7 @@ class MainActivity : AppCompatActivity() {
 
         fun itemMenu(item: LibraryScanner.Item) {
             val options = listOf(
-                Choice("Open", "Opens it with another app", "files"),
+                Choice("Open", "Opens it with another app", "openapp"),
                 Choice("Share", "Sends it to another app", "share"),
                 Choice("Rename", "Changes the file name", "edit"),
                 Choice("Delete", "Removes the file from the phone", "trashred"),
@@ -13029,6 +13029,33 @@ class MainActivity : AppCompatActivity() {
                 row.addView(buttonsRow)
             }
 
+            // The exact MediaInfo report of this file (like ruTorrent's mediainfo plugin).
+            val mediaInfoButton = Button(this).apply {
+                text = "Media info"
+                setOnClickListener { DirectDownloadUi.showMediaInfo(this@MainActivity, file) }
+            }
+            TabIcons.apply(mediaInfoButton, "mediainfo", 24, 8)
+            deepBlueButtons(true, mediaInfoButton)
+            run {
+                val d = resources.displayMetrics.density
+                val normal = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(Color.parseColor("#0B6E4F")); cornerRadius = 8f * d
+                    setStroke((2.5f * d).toInt().coerceAtLeast(2), Color.parseColor("#8BC34A"))
+                }
+                val pressed = android.graphics.drawable.GradientDrawable().apply {
+                    setColor(Color.parseColor("#11895F")); cornerRadius = 8f * d
+                    setStroke((2f * d).toInt().coerceAtLeast(1), Color.WHITE)
+                }
+                mediaInfoButton.background = android.graphics.drawable.StateListDrawable().apply {
+                    addState(intArrayOf(android.R.attr.state_pressed), pressed)
+                    addState(intArrayOf(), normal)
+                }
+                mediaInfoButton.setTextColor(Color.WHITE)
+                mediaInfoButton.setTypeface(mediaInfoButton.typeface, android.graphics.Typeface.BOLD)
+                mediaInfoButton.minHeight = (52f * d).toInt()
+            }
+            row.addView(mediaInfoButton)
+
             fileListLayout.addView(row)
         }
 
@@ -13791,7 +13818,7 @@ class MainActivity : AppCompatActivity() {
         contentText: TextView
     ) {
         val options = listOf(
-            Choice("Open", "Opens it with another app", "files"),
+            Choice("Open", "Opens it with another app", "openapp"),
             Choice("Share", "Sends it to another app", "share"),
             Choice("Delete", "Removes the file from the phone", "trashred"),
             Choice("Rename", "Changes the file name", "edit")
